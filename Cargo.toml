@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rustcloud-core",
+    "crates/rustcloud-theme",
+    "crates/rustcloud-storage",
+    "crates/rustcloud-api",
+    "crates/rustcloud-audio",
+    "crates/rustcloud-app",
+    "crates/rustcloud-auth",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Pinned pre-release revision of anomalyco/rune (verified 2026-12-24).
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rustcloud-core = { path = "crates/rustcloud-core" }
+rustcloud-storage = { path = "crates/rustcloud-storage" }
+rustcloud-api = { path = "crates/rustcloud-api" }
+rustcloud-audio = { path = "crates/rustcloud-audio" }
+rustcloud-theme = { path = "crates/rustcloud-theme" }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "ogg", "vorbis", "flac", "wav", "pcm", "isomp4"] }
+cpal = "0.15"
+rustfft = "6"
+rtrb = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.33", features = ["bundled"] }
+keyring = { version = "3", features = ["windows-native"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "warn"
+
+# Optimize heavy dependencies (Rune, wgpu, taffy, parley) so `cargo run` stays silky 60+ fps.
+# Use opt-level 2 (not 1) per Rune's note on rustc 1.99.1.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

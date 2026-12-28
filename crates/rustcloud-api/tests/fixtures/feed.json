@@ -1,0 +1,35 @@
+{
+  "collection": [
+    {
+      "type": "track-repost",
+      "created_at": "2026-01-04T10:00:00Z",
+      "origin": {
+        "kind": "track",
+        "id": 42,
+        "title": "Midnight Signal (Edit)",
+        "duration": 258000,
+        "streamable": true,
+        "user": {
+          "id": 7,
+          "username": "kaito.fm"
+        }
+      }
+    },
+    {
+      "type": "playlist",
+      "created_at": "2026-01-04T09:00:00Z",
+      "user": {
+        "id": 8,
+        "username": "mira"
+      },
+      "origin": {
+        "kind": "playlist",
+        "id": 900,
+        "title": "Late night coding",
+        "duration": 5400000,
+        "track_count": 2
+      }
+    }
+  ],
+  "next_href": "https://api-v2.soundcloud.com/me/feed?offset=2"
+}

@@ -1,0 +1,42 @@
+# Rust / Cargo
+/target/
+*.rs.bk
+*.pdb
+
+# Environment & Secrets
+.env
+.env.*
+*.key
+*.pem
+
+# Local app data / caches
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.part
+/cache/
+/offline/
+/tmp/
+
+# Local-only notes, agent tooling, and internal planning docs
+/vault/
+/.agents/
+/AGENTS.md
+/PLAN.md
+
+# Snapshots (keep committed baselines in tests/goldens)
+*.snap.png
+/out/
+
+# Obsidian local workspace state (keep notes & vault settings)
+vault/.obsidian/workspace.json
+vault/.obsidian/workspace-mobile.json
+vault/.obsidian/cache
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

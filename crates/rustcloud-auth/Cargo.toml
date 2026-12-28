@@ -1,0 +1,13 @@
+[package]
+name = "rustcloud-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tao = "0.32"
+wry = "0.50"
+
+[lints]
+workspace = true

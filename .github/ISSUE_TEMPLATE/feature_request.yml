@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest an improvement or new feature for RustCloud
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem and proposal
+      placeholder: Describe what you want to do and how RustCloud should handle it.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Extra context (optional)
+      placeholder: Links, screenshots, or design references.

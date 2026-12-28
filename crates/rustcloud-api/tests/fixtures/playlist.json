@@ -1,0 +1,42 @@
+{
+  "kind": "playlist",
+  "id": 900,
+  "urn": "soundcloud:playlists:900",
+  "title": "Late night coding",
+  "description": "focus set",
+  "duration": 5400000,
+  "track_count": 2,
+  "artwork_url": "https://i1.sndcdn.com/artworks-playlist-large.jpg",
+  "permalink_url": "https://soundcloud.com/kaito-fm/sets/late-night-coding",
+  "user": {
+    "id": 7,
+    "username": "kaito.fm"
+  },
+  "tracks": [
+    {
+      "kind": "track",
+      "id": 42,
+      "title": "Midnight Signal (Edit)",
+      "duration": 258000,
+      "streamable": true,
+      "user": {
+        "id": 7,
+        "username": "kaito.fm"
+      }
+    },
+    {
+      "kind": "track",
+      "id": 101,
+      "title": "Warm Kernel",
+      "duration": 242000,
+      "streamable": true
+    }
+  ],
+  "is_album": false,
+  "genre": "Electronic",
+  "created_at": "2026-01-03T00:00:00Z",
+  "last_modified": "2026-01-04T00:00:00Z",
+  "likes_count": 31,
+  "reposts_count": 2,
+  "streamable": true
+}

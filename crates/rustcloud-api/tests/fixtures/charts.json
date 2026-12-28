@@ -1,0 +1,30 @@
+{
+  "collection": [
+    {
+      "kind": "trending",
+      "charts": [
+        {
+          "genre": "soundcloud:genres:electronic",
+          "kind": "trending",
+          "last_updated": "2026-01-04T00:00:00Z",
+          "collection": [
+            {
+              "kind": "track",
+              "id": 42,
+              "title": "Midnight Signal (Edit)",
+              "duration": 258000,
+              "streamable": true
+            },
+            {
+              "kind": "track",
+              "id": 101,
+              "title": "Warm Kernel",
+              "duration": 242000,
+              "streamable": true
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

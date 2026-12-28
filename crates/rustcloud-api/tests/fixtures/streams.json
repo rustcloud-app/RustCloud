@@ -1,0 +1,24 @@
+{
+  "hls": {
+    "url": "https://cf-hls-media.sndcdn.com/playlist/abc.m3u8?token=1"
+  },
+  "progressive": [
+    {
+      "url": "https://cf-media.sndcdn.com/abc.128.mp3",
+      "quality": "sq",
+      "mime_type": "audio/mpeg"
+    },
+    {
+      "url": "https://cf-media.sndcdn.com/abc.256.mp3",
+      "quality": "hq",
+      "mime_type": "audio/mpeg"
+    }
+  ],
+  "previews": [
+    {
+      "url": "https://cf-media.sndcdn.com/preview.mp3",
+      "quality": "sq",
+      "mime_type": "audio/mpeg"
+    }
+  ]
+}

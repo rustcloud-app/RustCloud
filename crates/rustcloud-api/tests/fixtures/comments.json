@@ -1,0 +1,42 @@
+{
+  "collection": [
+    {
+      "kind": "comment",
+      "id": 1001,
+      "track_id": 42,
+      "timestamp": 42000,
+      "body": "The moment the low-pass filter opens up.",
+      "user": {
+        "id": 8,
+        "username": "mira"
+      },
+      "created_at": "2026-01-02T04:00:00Z"
+    },
+    {
+      "kind": "comment",
+      "id": 1002,
+      "track_id": 42,
+      "timestamp": 178000,
+      "body": "Insane stereo width on open-back headphones.",
+      "user": {
+        "id": 9,
+        "username": "nx_01"
+      },
+      "created_at": "2026-01-02T04:05:00Z"
+    },
+    {
+      "kind": "comment",
+      "id": 1003,
+      "track_id": 42,
+      "timestamp": 96000,
+      "body": "Sub-bass locks right into the pocket here.",
+      "user": {
+        "id": 10,
+        "username": "dima.rs"
+      },
+      "created_at": "2026-01-02T04:02:00Z"
+    }
+  ],
+  "total_results": 3,
+  "next_href": null
+}

@@ -1,0 +1,25 @@
+{
+  "collection": [
+    {
+      "kind": "track",
+      "id": 42,
+      "title": "Midnight Signal (Edit)",
+      "duration": 258000,
+      "streamable": true
+    },
+    {
+      "kind": "user",
+      "id": 7,
+      "username": "kaito.fm",
+      "verified": true
+    },
+    {
+      "kind": "playlist",
+      "id": 900,
+      "title": "Late night coding",
+      "duration": 5400000,
+      "track_count": 2
+    }
+  ],
+  "total_results": 3
+}

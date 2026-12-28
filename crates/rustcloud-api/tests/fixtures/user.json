@@ -1,0 +1,18 @@
+{
+  "kind": "user",
+  "id": 7,
+  "urn": "soundcloud:users:7",
+  "username": "kaito.fm",
+  "full_name": "Kaito FM",
+  "permalink_url": "https://soundcloud.com/kaito-fm",
+  "avatar_url": "https://i1.sndcdn.com/avatars-7-large.jpg",
+  "description": "night shift radio",
+  "city": null,
+  "country": "JP",
+  "followers_count": 1200,
+  "followings_count": 12,
+  "track_count": 34,
+  "playlist_count": 5,
+  "likes_count": 99,
+  "verified": true
+}
