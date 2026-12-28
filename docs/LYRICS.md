@@ -1,36 +1,36 @@
-# Live Lyrics and LRC Editor
+# Live Lyrics и редактор LRC
 
-RustCloud resolves lyrics in layers so online databases handle common releases instantly and local models cover SoundCloud exclusives and demos.
+RustCloud ищет тексты по уровням: сначала готовые базы в сети, а локальные модели нужны для эксклюзивов и демок на SoundCloud.
 
-## Resolution order
+## Порядок поиска
 
-1. **Local SQLite cache (`lyrics_cache`)**: instant load by `track_id`, preserving manual edits.
-2. **`lrclib.net` (primary online source)**: matches cleaned title/artist plus duration tolerance. Also retries swapped `Track - Artist` forms and stripped parenthetical tags (such as `(prod. ...)` or `[demo]`), while preserving dotted names like `g.a.d`.
-3. **NetEase public API (fallback)**: requires strict title overlap and duration tolerance to avoid attaching unrelated tracks.
-4. **Local ASR (manual trigger)**: runs only when you click **Recognize** and never loads the UI or audio thread.
+1. **Локальный кэш SQLite (`lyrics_cache`)**: мгновенное открытие по `track_id`, сохраняет ручные правки.
+2. **`lrclib.net` (основной источник)**: сопоставляет очищенное название, артиста и длительность. Пробует переставленный вариант `Трек - Артист` и название без скобок (например, `(prod. ...)` или `[demo]`), сохраняя короткие имена с точками вроде `g.a.d`.
+3. **Публичный API NetEase (запасной)**: требует строгого совпадения названия и длительности, чтобы не подставлять чужой трек.
+4. **Локальное распознавание (вручную)**: запускается только по кнопке **«Распознать»** и не нагружает поток UI или аудио.
 
-## Local ASR engines
+## Локальные движки распознавания
 
-Settings -> **Text and Karaoke** splits both engines into independent cards with separate status, progress, and download actions:
+В `Настройки -> Текст и караоке` движки разделены на независимые карточки со своим статусом, прогрессом и кнопкой загрузки:
 
-| Engine | Model and runtime | Best for |
+| Движок | Модель и рантайм | Для чего лучше |
 | --- | --- | --- |
-| **whisper.cpp** | `ggml-base.bin` (~142 MB), `ggml-small.bin` (~466 MB), or `ggml-large-v3-turbo-q5_0.bin` (~547 MB) + `whisper-cli.exe` | Multilingual tracks and quick switching (`Auto`, `RU`, `EN`). |
-| **GigaAM v3 (Sber)** | `gigaam_v3_e2e_ctc_int8.onnx` (~320 MB) + `gigaam_v3_e2e_ctc_tokens.txt` + `sherpa-onnx` (~24 MB) | Russian vocals, slang, and speech over background music. |
+| **whisper.cpp** | `ggml-base.bin` (~142 МБ), `ggml-small.bin` (~466 МБ) или `ggml-large-v3-turbo-q5_0.bin` (~547 МБ) + `whisper-cli.exe` | Мультиязычные треки и переключение `Auto`, `RU`, `EN`. |
+| **GigaAM v3 (Сбер)** | `gigaam_v3_e2e_ctc_int8.onnx` (~320 МБ) + `gigaam_v3_e2e_ctc_tokens.txt` + `sherpa-onnx` (~24 МБ) | Русский вокал, сленг и речь на фоне музыки. |
 
-Audio is preprocessed through a vocal-conditioning chain (mid/side emphasis, 2-stage 110 Hz high-pass filter, 7 kHz low-pass filter, 3:1 soft compressor, and `-1.5 dBFS` normalization) into 16 kHz mono WAV before inference.
+Перед распознаванием аудио проходит предобработку в 16 kHz моно WAV: усиление mid/side-канала, двухступенчатый ФВЧ 110 Гц, ФНЧ 7 кГц, мягкий компрессор 3:1 и нормализация до `-1.5 dBFS`.
 
-For GigaAM v3, long tracks are cut near quiet RMS valleys (~22 s segments), decoded in a single `sherpa-onnx-offline.exe` invocation (model loads once), and converted from SentencePiece `▁` token timestamps into phrase-level `.lrc` lines broken on pauses, punctuation, and line-length bounds.
+Для GigaAM v3 длинные треки режутся в тихих провалах RMS (~22 с), декодируются **одним** запуском `sherpa-onnx-offline.exe` (модель грузится один раз), после чего токенные таймкоды SentencePiece (`▁`) собираются в слова и короткие фразовые строки `.lrc` по паузам, пунктуации и длине.
 
-Downloads use `Accept-Encoding: identity`, HTTP `Range` resume from `.part` files, and up to 6 retry attempts.
+Загрузка моделей идёт с заголовком `Accept-Encoding: identity`, докачкой по HTTP `Range` из `.part` и до 6 попыток при обрыве связи.
 
-## Per-run override
+## Выбор на один запуск
 
-Beside **Recognize**, a dropdown lets you pick a model (`Base`, `Small`, `Turbo`, `GigaAM`) and language (`Auto`, `RU`, `EN`) for the current track without changing your defaults in Settings.
+Рядом с кнопкой **«Распознать»** есть выпадающее меню, где можно выбрать модель (`Base`, `Small`, `Turbo`, `GigaAM`) и язык (`Auto`, `RU`, `EN`) только для текущего трека, не меняя значения по умолчанию в настройках.
 
-## LRC Editor
+## Редактор LRC
 
-- Click any timestamp to stamp the current playback time, or nudge by `-0.5 s` / `+0.5 s`.
-- Click a line to edit both text and exact `MM:SS.cs` timestamp (lines re-sort automatically on save).
-- Toolbar supports adding a line at the current playback time, splitting a line in half, deleting lines, Undo (`Ctrl+Z`), Redo (`Ctrl+Y` / `Ctrl+Shift+Z`), snapshot Cancel, and **Reset to lrclib.net**.
-- Import and Export read/write `.lrc` files under `%LOCALAPPDATA%\RustCloud\lyrics\`.
+- Клик по таймкоду подставляет текущее время воспроизведения, стрелки `<` и `>` сдвигают на `-0.5 с` / `+0.5 с`.
+- Клик по строке открывает редактирование текста и точного времени `MM:SS.cs` (при сохранении строки сортируются автоматически).
+- На панели есть добавление строки на текущем времени, разделение строки пополам, удаление, **Назад** (`Ctrl+Z`), **Вперёд** (`Ctrl+Y` / `Ctrl+Shift+Z`), **Отменить** (откат к снимку) и **Сбросить к lrclib.net**.
+- Импорт и экспорт работают с файлами `.lrc` в `%LOCALAPPDATA%\RustCloud\lyrics\`.

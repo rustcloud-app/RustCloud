@@ -1,17 +1,17 @@
-name: Feature request
-description: Suggest an improvement or new feature for RustCloud
+name: Предложение функции
+description: Предложить улучшение или новую возможность для RustCloud
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
   - type: textarea
     id: summary
     attributes:
-      label: Problem and proposal
-      placeholder: Describe what you want to do and how RustCloud should handle it.
+      label: Задача и предложение
+      placeholder: Опишите, что хотите сделать и как RustCloud должен себя вести.
     validations:
       required: true
   - type: textarea
     id: notes
     attributes:
-      label: Extra context (optional)
-      placeholder: Links, screenshots, or design references.
+      label: Дополнительно (необязательно)
+      placeholder: Ссылки, скриншоты или примеры.

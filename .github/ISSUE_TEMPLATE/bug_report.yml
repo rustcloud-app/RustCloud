@@ -1,53 +1,53 @@
-name: Bug report
-description: Report a crash, visual issue, playback bug, or lyrics problem
+name: Сообщить об ошибке
+description: Вылет, визуальный баг, проблема со звуком или текстами песен
 title: "[Bug]: "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Never paste your `oauth_token` or raw SoundCloud cookies into an issue.
-        RustCloud masks tokens in `%LOCALAPPDATA%\RustCloud\logs\rustcloud.log`, but double-check before posting.
+        Никогда не вставляйте сюда свой `oauth_token` или cookies SoundCloud.
+        RustCloud маскирует токены в `%LOCALAPPDATA%\RustCloud\logs\rustcloud.log`, но перепроверьте текст перед отправкой.
   - type: input
     id: version
     attributes:
-      label: RustCloud version
+      label: Версия RustCloud
       placeholder: "0.1.0"
     validations:
       required: true
   - type: input
     id: os
     attributes:
-      label: Windows version
+      label: Версия Windows
       placeholder: "Windows 11 24H2"
     validations:
       required: true
   - type: dropdown
     id: area
     attributes:
-      label: Area
+      label: Раздел
       options:
-        - Playback / HLS / Audio
-        - UI / Layout / Animation
-        - Live Lyrics / LRC Editor / Whisper / GigaAM
-        - Library / Playlists / Cache
-        - Auth / API
-        - Other
+        - Воспроизведение / HLS / Аудио
+        - Интерфейс / Вёрстка / Анимации
+        - Live Lyrics / Редактор LRC / Whisper / GigaAM
+        - Библиотека / Плейлисты / Кэш
+        - Вход / API
+        - Другое
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
-      label: Steps to reproduce
+      label: Шаги для воспроизведения
       placeholder: |
-        1. Open ...
-        2. Click ...
-        3. Observe ...
+        1. Открыть ...
+        2. Нажать ...
+        3. Что происходит ...
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: Relevant log lines (optional)
-      description: From `%LOCALAPPDATA%\RustCloud\logs\rustcloud.log` (check that no token is included).
+      label: Фрагмент лога (необязательно)
+      description: Из `%LOCALAPPDATA%\RustCloud\logs\rustcloud.log` (убедитесь, что внутри нет токена).
       render: text

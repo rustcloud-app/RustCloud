@@ -1,29 +1,29 @@
-# Roadmap
+# Дорожная карта (Roadmap)
 
-Tracks what is already shipped in `0.1.0` and what comes next before and after `v1.0`.
+Что уже вошло в `0.1.0` и что запланировано до `v1.0` и дальше.
 
-## Completed (`0.1.0`)
+## Выполнено (`0.1.0`)
 
-- Native Rune GPU shell with recessed sidebar, floating Player Dock, custom frameless window controls, and system tray flyout.
-- Guest browsing via automatic `client_id` extraction and optional OAuth session stored in Windows Credential Manager.
-- Progressive MP3 and HLS `.m3u8` streaming with timed `#EXTINF` seek, lock-free `cpal` output, 10-band biquad EQ, loudness normalization, and live FFT waveform.
-- Home, Trends, Feed, Library (SoundCloud likes, local likes, local playlists, listening history), Artist profile (with real `visual_url` banners), Track view, and Settings.
-- Live Lyrics with `lrclib.net` + NetEase lookup, fullscreen Karaoke view, `whisper.cpp` (`Base` / `Small` / `Turbo`), Sber `GigaAM v3 INT8` (`sherpa-onnx` with SentencePiece token timestamps), per-run picker, and a full LRC editor (undo/redo, cancel, reset to `lrclib.net`, import/export).
-- Separate LRU cache and non-evicted offline downloads manager, plus share-with-timestamp (`#t=MM:SS`).
-- CI workflow (`fmt`, `clippy`, `test`), release packaging workflow, and structured GitHub Issue templates.
+- Нативная оболочка на Rune (GPU) с боковой панелью, плавающим доком плеера, квадратными кнопками окна и меню в системном трее.
+- Гостевой режим с автоизвлечением `client_id` и опциональным входом через `oauth_token` в Диспетчере учётных данных Windows.
+- Прогрессивный MP3 и стриминг HLS `.m3u8` с точной перемоткой по `#EXTINF`, lock-free вывод `cpal`, 10-полосный biquad-эквалайзер, нормализация громкости и живая FFT-волна.
+- Экраны Главная, Тренды, Лента, Библиотека (лайки SoundCloud, локальные лайки, локальные плейлисты, история), Артист (с реальными баннерами `visual_url`), Трек и Настройки.
+- Live Lyrics (`lrclib.net` + NetEase), полноэкранное караоке, `whisper.cpp` (`Base` / `Small` / `Turbo`), `GigaAM v3 INT8` от Сбера (`sherpa-onnx` с токенными таймкодами SentencePiece), выбор модели на один запуск и полный редактор `.lrc` (undo/redo, отмена, сброс к `lrclib.net`, импорт/экспорт).
+- Раздельный LRU-кэш и невытесняемый менеджер офлайн-загрузок, копирование ссылки с таймкодом (`#t=MM:SS`).
+- GitHub Actions для CI (`fmt`, `clippy`, `test`) и релизов, шаблоны Issues и кнопка «Нашёл баг» в настройках.
 
-## Next (v0.2 to v1.0)
+## Дальше (`v0.2` - `v1.0`)
 
-- [ ] **GitHub Organization & Bug Report button**: move repositories into the project organization and add a "Report a bug" button in Settings that opens a pre-filled issue form (version and environment only, never `oauth_token`).
-- [ ] **Long-track auto-resume**: seek automatically to the saved position when reopening tracks longer than 15 minutes (saving and loading in SQLite is already wired).
-- [ ] **Windows SMTC and background global hotkeys**: native OS media overlay and system-wide shortcuts when the window is unfocused.
-- [ ] **Performance benchmark sweep**: record actual cold start, idle/playback RAM, CPU, Eco-mode tray CPU, and stripped binary size against the targets in `README.md`.
-- [ ] **OTA updater**: in-app update dialog with version, changelog, download progress, and minimized progress strip above the sidebar profile card (with SHA-256 verification before restart).
-- [ ] **Installer packaging**: portable zip (automated in `release.yml`) plus optional MSI/NSIS installer and user theme guide.
+- [ ] **Автовозврат позиции длинных треков (`> 15 мин`)**: сохранение и загрузка позиции в SQLite уже готовы, осталось автоматически перематывать трек при повторном открытии.
+- [ ] **Windows SMTC и фоновые глобальные хоткеи**: системный медиа-оверлей Windows и горячие клавиши при свёрнутом окне.
+- [ ] **Замеры производительности (бенчмарки)**: фактические цифры холодного старта, RAM, CPU, CPU в трее (Eco) и размера release-бинарника против целевых бюджетов в `README.md`.
+- [ ] **OTA-обновления (in-app updater)**: окно обновления с версией, описанием изменений, кнопкой «Скачать», прогрессом и сворачиванием в полоску над мини-профилем (с проверкой SHA-256 перед перезапуском).
+- [ ] **Финализация UI и ошибок**: полировка пустых состояний, сетевых ошибок, потери `client_id` и навигации с клавиатуры.
+- [ ] **Установщик для Windows и гайд по темам**: портативный zip уже собирается в `release.yml`, дальше опциональный MSI/NSIS и документация пользовательских `.toml`/`.json` тем.
 
-## Later (`v1.x`)
+## Позже (`v1.x`)
 
-- [ ] **Linux and macOS platform adapters**: MPRIS on Linux and `MPNowPlayingInfoCenter` on macOS behind the platform layer.
-- [ ] **Optional vocal separation before ASR**: evaluate `sherpa-onnx-offline-source-separation` to improve lyrics accuracy on dense mixes.
-- [ ] **Crossfade tuning and backup/restore**: JSON export/import of settings, themes, and EQ presets (excluding `oauth_token`).
-- [ ] **Extended search filters**: duration, upload date, and downloadable status filters.
+- [ ] **Адаптеры Linux и macOS**: MPRIS для Linux и `MPNowPlayingInfoCenter` для macOS.
+- [ ] **Отделение вокала перед ASR**: проверка `sherpa-onnx-offline-source-separation` для более точного распознавания на плотных миксах.
+- [ ] **Тонкая настройка кроссфейда и бэкап настроек**: экспорт/импорт тем, EQ-пресетов и настроек в JSON (без `oauth_token`).
+- [ ] **Расширенные фильтры поиска**: длительность, дата загрузки и доступность скачивания.

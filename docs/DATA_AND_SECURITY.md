@@ -1,28 +1,28 @@
-# Data Locations and Security
+# Хранение данных и безопасность
 
-## Local files (Windows)
+## Где лежат файлы (Windows)
 
-All runtime state lives under `%LOCALAPPDATA%\RustCloud\`:
+Все локальные данные находятся в `%LOCALAPPDATA%\RustCloud\`:
 
-| Path | Contents |
+| Путь | Содержимое |
 | --- | --- |
-| `rustcloud.sqlite` | Track/artist metadata, local playlists, local likes, listening history, lyrics cache, offline index, settings. |
-| `cache\` | LRU disk cache for artwork and streamed audio segments. |
-| `offline\` | Pinned offline downloads (excluded from LRU eviction). |
-| `lyrics\` | User-exported and imported `.lrc` files. |
-| `models\` | Optional `whisper.cpp`, `GigaAM v3`, and `sherpa-onnx` binaries/models. |
-| `client_id.txt` | Cached public guest `client_id` (not a secret). |
-| `logs\rustcloud.log` | Diagnostic log for API, HLS, audio, cache, and ASR errors. |
+| `rustcloud.sqlite` | Метаданные треков и артистов, локальные плейлисты и лайки, история прослушиваний, кэш текстов, индекс офлайн-загрузок, настройки. |
+| `cache\` | Дисковый LRU-кэш обложек и аудиосегментов. |
+| `offline\` | Закреплённые офлайн-загрузки (не удаляются LRU-очисткой). |
+| `lyrics\` | Импортированные и экспортированные файлы `.lrc`. |
+| `models\` | Опциональные бинарники и модели `whisper.cpp`, `GigaAM v3` и `sherpa-onnx`. |
+| `client_id.txt` | Публичный гостевой `client_id` (не является секретом). |
+| `logs\rustcloud.log` | Диагностический лог ошибок API, HLS, аудио, кэша и ASR. |
 
-## Credentials and logging
+## Учётные данные и логи
 
-- `oauth_token` is stored **only** in the OS Keyring (Windows Credential Manager via `keyring`). It is never written to SQLite, config files, or logs.
-- `ClientConfig`'s `Debug` implementation redacts `oauth_token`.
-- `logger.rs` masks `OAuth <token>`, `oauth_token=...`, and `client_id=...` fragments before writing to disk.
-- Network diagnostics for write failures record method, path without query parameters, HTTP status, and a truncated response snippet.
+- `oauth_token` хранится **только** в OS Keyring (Диспетчер учётных данных Windows через `keyring`). Он никогда не пишется в SQLite, конфиги или логи.
+- Реализация `Debug` для `ClientConfig` маскирует `oauth_token`.
+- `logger.rs` скрывает фрагменты `OAuth <token>`, `oauth_token=...` и `client_id=...` перед записью на диск.
+- При ошибках записи в сеть логируется метод, путь без query-параметров, HTTP-статус и короткий фрагмент ответа.
 
-## Third-party boundaries
+## Внешние сервисы и ограничения
 
-- RustCloud does not run any backend server, telemetry, or analytics.
-- RustCloud does not route tokens through external relay servers.
-- Features gated by CAPTCHA or DataDome (comments, `POST /me/followings/{id}`) are not bypassed; follows fall back to local SQLite storage.
+- У RustCloud нет собственного бэкенда, телеметрии и аналитики.
+- Токены пользователей не отправляются на сторонние прокси или relay-серверы.
+- Методы, закрытые капчей или DataDome (комментарии и `POST /me/followings/{id}`), не обходятся; подписки сохраняются локально в SQLite.

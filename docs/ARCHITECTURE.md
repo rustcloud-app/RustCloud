@@ -1,28 +1,28 @@
-# Architecture
+# Архитектура
 
-RustCloud is a 7-crate Rust workspace targeting Windows first with strict thread separation.
+RustCloud состоит из 7 крейтов в одном Cargo workspace с упором на Windows и жёстким разделением потоков.
 
-## Workspace crates
+## Крейты workspace
 
-| Crate | Responsibility |
+| Крейт | Назначение |
 | --- | --- |
-| `rustcloud-core` | Pure domain types, routes, genres, waveform helpers, LRC parser/formatter, and timestamp utilities. Zero UI or network I/O. |
-| `rustcloud-theme` | Semantic design tokens, built-in dark/light palettes, contrast checks, and color packing. |
-| `rustcloud-storage` | SQLite WAL database (tracks, artists, playlists, history, likes cache, lyrics cache, offline index, settings), LRU disk cache, and OS Keyring wrapper (`keyring`). |
-| `rustcloud-api` | Async SoundCloud v2 client (`reqwest` + `rustls`), automatic guest `client_id` discovery and refresh, HLS `.m3u8` parsing, `lrclib.net` + NetEase lyrics lookup, and resumable streaming downloads. |
-| `rustcloud-audio` | `symphonia` decoder, `cpal` output thread, lock-free `rtrb` ring buffer, 10-band biquad EQ, loudness normalization, and `rustfft` spectrum analysis. |
-| `rustcloud-auth` | Isolated helper binary for the optional interactive sign-in window. |
-| `rustcloud-app` | Rune UI shell, state store, screens, unified SVG icon catalog, redacted logger, and background command coordinator. |
+| `rustcloud-core` | Чистые доменные типы, маршруты, жанры, хелперы волны, парсер/форматтер LRC и утилиты таймкодов. Без UI и сетевого ввода-вывода. |
+| `rustcloud-theme` | Семантические токены дизайна, встроенные тёмная и светлая палитры, проверки контраста и упаковка цветов. |
+| `rustcloud-storage` | SQLite в режиме WAL (треки, артисты, плейлисты, история, кэш лайков, кэш текстов, индекс офлайн-файлов, настройки), дисковый LRU-кэш и обёртка над OS Keyring (`keyring`). |
+| `rustcloud-api` | Асинхронный клиент SoundCloud v2 (`reqwest` + `rustls`), автопоиск и обновление гостевого `client_id`, парсинг HLS `.m3u8`, поиск текстов через `lrclib.net` и NetEase, потоковая загрузка с докачкой. |
+| `rustcloud-audio` | Декодер `symphonia`, поток вывода `cpal`, lock-free кольцевой буфер `rtrb`, 10-полосный biquad-эквалайзер, нормализация громкости и FFT-анализ (`rustfft`). |
+| `rustcloud-auth` | Изолированный вспомогательный бинарник для опционального окна входа. |
+| `rustcloud-app` | Оболочка Rune UI, состояние приложения, экраны, единый набор SVG-иконок, логгер с маскированием секретов и фоновый координатор команд. |
 
-## Threading invariants
+## Инварианты потоков
 
-1. **The UI thread never blocks** on network, disk, decoding, or SQLite I/O. All side effects cross `mpsc` channels (`BackendCmd` in, `BackendEvent` out).
-2. **The `cpal` audio thread never allocates or locks a `Mutex`.** It reads decoded samples from an `rtrb` lock-free ring buffer and applies precomputed biquad coefficients.
-3. **Eco mode pauses visual work.** When minimized to the tray or running in Eco mode, FFT computation and ambient shader updates stop while audio keeps playing.
-4. **No `unsafe` in domain or UI crates.** The workspace enforces `unsafe_code = "deny"` and `await_holding_lock = "deny"`.
+1. **Поток UI никогда не блокируется** сетью, диском, декодированием или SQLite. Все команды и события ходят через каналы `mpsc` (`BackendCmd` и `BackendEvent`).
+2. **Аудиопоток `cpal` не аллоцирует память и не берёт `Mutex`.** Он читает готовые сэмплы из `rtrb` и применяет заранее посчитанные коэффициенты biquad-фильтров.
+3. **Eco-режим останавливает визуальную нагрузку.** При сворачивании в трей или включённом Eco-режиме расчёт FFT и обновление шейдера фона прекращаются, а звук продолжает играть.
+4. **Запрет `unsafe` в доменном и UI-коде.** В workspace включены `unsafe_code = "deny"` и `await_holding_lock = "deny"`.
 
-## Build profiles
+## Профили сборки
 
-- `rust-toolchain.toml` pins Rust `1.99.1` (required by the pinned `anomalyco/rune` revision `fe9b5cfd5409a32d66958d3ecad4645197ae2c75`).
-- Dev builds compile external dependencies at `opt-level = 2` so `cargo run` stays responsive with GPU rendering.
-- Release builds use `lto = "thin"`, `strip = true`, and `codegen-units = 1`.
+- `rust-toolchain.toml` закрепляет Rust `1.99.1` (требование закреплённой ревизии `anomalyco/rune` `fe9b5cfd5409a32d66958d3ecad4645197ae2c75`).
+- В dev-сборке внешние зависимости компилируются с `opt-level = 2`, чтобы GPU-рендер работал плавно при `cargo run`.
+- В release-сборке используются `lto = "thin"`, `strip = true` и `codegen-units = 1`.

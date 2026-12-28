@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="design/logo.svg" alt="RustCloud logo" width="88" height="88" />
+  <img src="design/logo.svg" alt="Логотип RustCloud" width="88" height="88" />
 </p>
 
 <h1 align="center">RustCloud</h1>
 
 <p align="center">
-  Native Windows desktop client for SoundCloud written in Rust with a GPU-accelerated Rune interface.
+  Нативный десктопный клиент SoundCloud для Windows на Rust с GPU-интерфейсом Rune.
 </p>
 
 <p align="center">
@@ -16,96 +16,96 @@
   <img alt="License MIT" src="https://img.shields.io/badge/license-MIT-blue" />
 </p>
 
-RustCloud plays SoundCloud tracks directly without Electron, Chromium, or a bundled browser runtime. Audio decoding, 10-band EQ, FFT analysis, HTTP streaming, and local SQLite persistence all run off the UI thread.
+RustCloud воспроизводит треки SoundCloud напрямую, без Electron, Chromium и встроенного браузера. Декодирование аудио, 10-полосный эквалайзер, FFT-анализ, HTTP-стриминг и локальная база SQLite работают вне потока интерфейса.
 
-## What works today
+## Что уже работает
 
-| Area | Details |
+| Раздел | Возможности |
 | --- | --- |
-| **Audio engine** | `symphonia` (MP3, AAC, Ogg/Vorbis, Opus/WebM, FLAC, WAV) + `cpal` lock-free ring buffer (`rtrb`), HLS `.m3u8` streaming with timed `#EXTINF` seeking, 10-band biquad EQ, loudness normalization, output device picker. |
-| **UI and navigation** | GPU rendering on pinned `anomalyco/rune`, Home / Trends / Feed / Library / Artist / Track / Settings routes, floating Player Dock with live FFT waveform, `Ctrl+K` search and `/resolve` URL preview, custom frameless window controls, system tray flyout, mouse back/forward buttons. |
-| **Live Lyrics** | Online lookup (`lrclib.net` primary, NetEase fallback), fullscreen Karaoke view, local transcription via `whisper.cpp` (`Base`, `Small`, `Turbo`) or Sber `GigaAM v3 INT8` (`sherpa-onnx`, SentencePiece token timestamps split into phrase-level `.lrc` lines), per-run model/language override without changing Settings defaults. |
-| **LRC Editor** | Inline text and `MM:SS.cs` timestamp editing, tap-to-sync, ±0.5 s nudge, split/delete line, `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` (including Cyrillic layout), snapshot Cancel, reset to `lrclib.net`, `.lrc` import/export. |
-| **Library and cache** | SoundCloud likes, local SQLite likes and playlists (hydrated with real artwork), listening history, dislikes, reposts, LRU cover/audio cache, separate non-evicted offline downloads folder. |
-| **Privacy and auth** | Guest browsing with automatic `client_id` extraction; optional OAuth session stored only in Windows Credential Manager (`keyring`). Logs mask `OAuth`, `oauth_token`, and `client_id`. |
+| **Аудиодвижок** | `symphonia` (MP3, AAC, Ogg/Vorbis, Opus/WebM, FLAC, WAV) + `cpal` через lock-free кольцевой буфер (`rtrb`), стриминг HLS `.m3u8` с точной перемоткой по `#EXTINF`, 10-полосный biquad-эквалайзер, нормализация громкости, выбор устройства вывода. |
+| **Интерфейс и навигация** | GPU-рендер на закреплённом `anomalyco/rune`, экраны Главная / Тренды / Лента / Библиотека / Артист / Трек / Настройки, плавающий док плеера с живой FFT-волной, поиск и разбор ссылок `Ctrl+K`, кастомные квадратные кнопки окна, меню в трее, кнопки мыши назад/вперёд. |
+| **Live Lyrics** | Онлайн-поиск (`lrclib.net` основной, NetEase запасной), полноэкранное караоке, локальная транскрибация через `whisper.cpp` (`Base`, `Small`, `Turbo`) или `GigaAM v3 INT8` от Сбера (`sherpa-onnx` с разбиением по токенным таймкодам SentencePiece), выбор модели/языка на один запуск без изменения настроек по умолчанию. |
+| **Редактор LRC** | Редактирование текста и точного таймкода `MM:SS.cs`, клик по времени для подстановки текущей позиции, сдвиг ±0.5 с, разделение/удаление строк, `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` (включая русскую раскладку), отмена к снимку, сброс к версии `lrclib.net`, импорт и экспорт `.lrc`. |
+| **Библиотека и кэш** | Лайки SoundCloud, локальные лайки и плейлисты в SQLite (с подгрузкой реальных обложек), история прослушиваний, дизлайки, репосты, LRU-кэш обложек и аудио, отдельная невытесняемая папка офлайн-загрузок. |
+| **Приватность и вход** | Гостевой режим с автоизвлечением `client_id`; опциональный вход с хранением `oauth_token` только в Диспетчере учётных данных Windows (`keyring`). Логи маскируют `OAuth`, `oauth_token` и `client_id`. |
 
-## Architecture
+## Архитектура
 
 ```mermaid
 flowchart LR
-    UI["UI Thread (Rune / wgpu)"] -->|BackendCmd| BG["Coordinator & Tokio Runtime"]
+    UI["Поток UI (Rune / wgpu)"] -->|BackendCmd| BG["Координатор и Tokio Runtime"]
     BG --> API["rustcloud-api (SoundCloud v2 + LRCLIB)"]
     BG --> DB["rustcloud-storage (SQLite WAL + DiskCache + Keyring)"]
     BG --> AUD["rustcloud-audio (symphonia + EQ + FFT)"]
-    AUD -->|rtrb lock-free ring| OUT["cpal Audio Output Thread"]
+    AUD -->|rtrb lock-free ring| OUT["Аудиопоток cpal"]
     BG -->|BackendEvent| UI
 ```
 
-Workspace crates: `rustcloud-core`, `rustcloud-theme`, `rustcloud-storage`, `rustcloud-api`, `rustcloud-audio`, `rustcloud-auth`, `rustcloud-app`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for threading invariants and crate boundaries.
+Крейты workspace: `rustcloud-core`, `rustcloud-theme`, `rustcloud-storage`, `rustcloud-api`, `rustcloud-audio`, `rustcloud-auth`, `rustcloud-app`. Подробнее про потоки и границы крейтов: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Quick start (Windows)
+## Быстрый старт (Windows)
 
-Prerequisites: Rust `1.99.1` (pinned in `rust-toolchain.toml`), MSVC build tools, and a Windows 10/11 machine with DirectX 12 or Vulkan support.
+Нужны: Rust `1.99.1` (закреплён в `rust-toolchain.toml`), MSVC Build Tools и Windows 10/11 с поддержкой DirectX 12 или Vulkan.
 
 ```powershell
-# Run formatting, clippy (-D warnings), and all workspace tests
+# Проверка форматирования, clippy (-D warnings) и всех тестов
 .\scripts\check.ps1
 
-# Run the desktop app
+# Запуск приложения
 cargo run -p rustcloud-app
 
-# Build a stripped LTO release binary
+# Сборка release-версии (LTO + strip)
 cargo build --release -p rustcloud-app
 ```
 
-Release binary output: `target\release\rustcloud-app.exe`.
+Готовый файл: `target\release\rustcloud-app.exe`.
 
-## Performance targets
+## Целевые бюджеты производительности
 
-Targets tracked for release builds on Windows:
+Ориентиры для release-сборки на Windows:
 
-| Metric | Target |
+| Метрика | Цель |
 | --- | --- |
-| Cold start to first frame | `< 400 ms` |
-| Idle RAM | `< 80 MB` |
-| Playback RAM | `< 120 MB` |
-| Playback CPU (visible UI) | `< 2.5%` |
-| Background / tray CPU (Eco mode) | `< 0.5%` |
-| Release binary size | `< 25 MB` |
+| Холодный старт до первого кадра | `< 400 мс` |
+| RAM в простое | `< 80 МБ` |
+| RAM при воспроизведении | `< 120 МБ` |
+| CPU при воспроизведении (окно видимо) | `< 2.5%` |
+| CPU в фоне / трее (Eco-режим) | `< 0.5%` |
+| Размер release-бинарника | `< 25 МБ` |
 
 <details>
-<summary><strong>Keyboard shortcuts</strong></summary>
+<summary><strong>Горячие клавиши</strong></summary>
 
-| Shortcut | Action |
+| Клавиша | Действие |
 | --- | --- |
-| `Space` | Play / Pause |
-| `Ctrl+K` | Open search and URL resolver |
-| `Esc` | Close active overlay or exit LRC editing |
-| `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / Redo inside the LRC editor |
-| Media keys | Play / Pause / Next / Previous |
-| Mouse Back / Forward | Navigate route history |
+| `Space` | Пауза / Воспроизведение |
+| `Ctrl+K` | Поиск и открытие ссылок SoundCloud |
+| `Esc` | Закрыть оверлей или выйти из редактирования LRC |
+| `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Назад / Вперёд в редакторе `.lrc` |
+| Медиаклавиши | Play / Pause / Next / Prev |
+| Кнопки мыши назад / вперёд | Навигация по истории экранов |
 
 </details>
 
 <details>
-<summary><strong>Known SoundCloud API limitations</strong></summary>
+<summary><strong>Известные ограничения SoundCloud API</strong></summary>
 
-RustCloud does not bypass CAPTCHAs, solve proof-of-work challenges, or route user tokens through third-party relay servers.
+RustCloud не обходит капчи, не решает PoW-проверки и не пропускает токены пользователей через сторонние серверы.
 
-- **Timed comments (`POST /tracks/{id}/comments`)**: gated by CAPTCHA, so comment posting is disabled in the UI.
-- **Server-side follow (`POST /me/followings/{id}`)**: SoundCloud responds with `HTTP 403` and a DataDome CAPTCHA URL (`geo.captcha-delivery.com`). Unfollowing (`DELETE`) succeeds on the server; new follows are saved locally in SQLite so your selection is preserved.
-- **Likes and reposts**: sent directly to SoundCloud with local SQLite fallback when a track returns `403` or `404`.
+- **Комментарии по таймкодам (`POST /tracks/{id}/comments`)**: закрыты капчей, отправка отключена.
+- **Серверная подписка (`POST /me/followings/{id}`)**: SoundCloud отвечает `HTTP 403` со ссылкой на капчу DataDome (`geo.captcha-delivery.com`). Отписка (`DELETE`) на сервере проходит; новые подписки сохраняются локально в SQLite.
+- **Лайки и репосты**: отправляются напрямую на SoundCloud с локальным сохранением в SQLite, если трек вернул `403` или `404`.
 
 </details>
 
-## Documentation
+## Документация
 
-- [ROADMAP.md](ROADMAP.md): completed milestones and upcoming releases.
-- [Design.md](Design.md): visual system, typography (`Inter` + `OpenMono`), and layout rules.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): crate layout, threads, and build configuration.
-- [docs/LYRICS.md](docs/LYRICS.md): online lookup, `whisper.cpp`, `GigaAM v3`, and LRC editor.
-- [docs/DATA_AND_SECURITY.md](docs/DATA_AND_SECURITY.md): local paths, Windows Credential Manager, and redaction.
+- [ROADMAP.md](ROADMAP.md): что сделано и что запланировано.
+- [Design.md](Design.md): дизайн-система, шрифты (`Inter` + `OpenMono`) и правила вёрстки.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): крейты, потоки и профили сборки.
+- [docs/LYRICS.md](docs/LYRICS.md): онлайн-поиск текстов, `whisper.cpp`, `GigaAM v3` и редактор `.lrc`.
+- [docs/DATA_AND_SECURITY.md](docs/DATA_AND_SECURITY.md): пути к данным, Windows Credential Manager и маскирование логов.
 
-## License
+## Лицензия
 
-Released under the [MIT License](LICENSE). RustCloud is an independent client and is not affiliated with SoundCloud.
+Проект распространяется по лицензии [MIT](LICENSE). RustCloud является независимым клиентом и не связан с SoundCloud.
