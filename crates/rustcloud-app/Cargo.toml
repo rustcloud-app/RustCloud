@@ -10,9 +10,11 @@ rune.workspace = true
 rustcloud-api.workspace = true
 rustcloud-audio.workspace = true
 rustcloud-core.workspace = true
+rustcloud-platform.workspace = true
 rustcloud-storage.workspace = true
 rustcloud-theme.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tokio.workspace = true
 
 [features]

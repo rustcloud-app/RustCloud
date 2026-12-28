@@ -1132,11 +1132,21 @@ mod tests {
         s.search_input.text = "ambient".to_owned();
         s.queue_search();
         assert!(!s.drain_poll(0.10));
-        assert!(cmd_rx.try_recv().is_err());
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            assert!(
+                !matches!(cmd, BackendCmd::Search { .. }),
+                "search must not fire before debounce deadline"
+            );
+        }
 
         assert!(s.drain_poll(0.35));
-        let cmd = cmd_rx.try_recv().expect("debounced search dispatched");
-        assert!(matches!(cmd, BackendCmd::Search { req_id: 1, .. }));
+        let mut saw_search = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, BackendCmd::Search { req_id: 1, .. }) {
+                saw_search = true;
+            }
+        }
+        assert!(saw_search, "debounced search dispatched");
 
         // Simulate a newer search superseding req_id 1.
         s.search_req_id = 2;

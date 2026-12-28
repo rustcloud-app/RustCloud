@@ -45,6 +45,20 @@ const SHERPA_RELEASE_API: &str =
 const GIGAAM_MODEL_FILE: &str = "gigaam_v3_e2e_ctc_int8.onnx";
 const GIGAAM_TOKENS_FILE: &str = "gigaam_v3_e2e_ctc_tokens.txt";
 const GIGAAM_TOKENS_URL: &str = "https://huggingface.co/Smirnov75/GigaAM-v3-sherpa-onnx/resolve/main/gigaam_v3_e2e_ctc_tokens.txt";
+const VOCAL_SEP_MODEL_FILE: &str = "UVR_MDXNET_1_9703.onnx";
+const VOCAL_SEP_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/UVR_MDXNET_1_9703.onnx";
+const UPDATE_RELEASE_API: &str =
+    "https://api.github.com/repos/rustcloud-app/RustCloud/releases/latest";
+
+/// Available GitHub release metadata for the in-app OTA updater.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub tag: String,
+    pub body: String,
+    pub zip_url: String,
+    pub sha256_url: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhisperModel {
@@ -328,6 +342,7 @@ pub enum BackendCmd {
         lang: String,
         align_plain: Option<LyricsDoc>,
         use_gigaam: bool,
+        use_vocal_sep: bool,
     },
     ExportLyrics {
         artist: String,
@@ -355,6 +370,16 @@ pub enum BackendCmd {
     },
     DownloadWhisper(WhisperModel),
     DownloadGigaAm,
+    DownloadVocalSep,
+    UpdateMediaMetadata {
+        title: String,
+        artist: String,
+        playing: bool,
+    },
+    SetMediaKeysEnabled(bool),
+    CheckUpdates,
+    DownloadUpdate(UpdateInfo),
+    InstallUpdate(PathBuf),
     SaveLyrics {
         track_id: u64,
         doc: LyricsDoc,
@@ -495,6 +520,19 @@ pub enum BackendEvent {
         downloading: bool,
         progress: f32,
         note: Option<String>,
+    },
+    VocalSepStatus {
+        installed: bool,
+        downloading: bool,
+        progress: f32,
+        note: Option<String>,
+    },
+    MediaKey(rustcloud_platform::PlatformMediaEvent),
+    UpdateAvailable(Option<UpdateInfo>),
+    UpdateProgress {
+        progress: f32,
+        done_path: Option<PathBuf>,
+        error: Option<String>,
     },
     LyricsCacheCleared,
     FollowChanged {
@@ -892,6 +930,10 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
             };
 
             let mut audio = AudioEngine::new();
+            let emit_media = emit.clone();
+            let media_bridge = rustcloud_platform::MediaBridge::start(move |ev| {
+                emit_media(BackendEvent::MediaKey(ev));
+            });
             let mut active_audio_id: u64 = 0;
             let mut eco_enabled = false;
             let play_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1272,6 +1314,19 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                 downloading: false,
                                 progress: 0.0,
                                 note: None,
+                            });
+                            emit(BackendEvent::VocalSepStatus {
+                                installed: find_vocal_sep_cli(&models_dir).is_some(),
+                                downloading: false,
+                                progress: 0.0,
+                                note: None,
+                            });
+                            let api_upd = api.clone();
+                            let emit_upd = emit.clone();
+                            rt.spawn(async move {
+                                if let Some(info) = check_github_update(&api_upd).await {
+                                    emit_upd(BackendEvent::UpdateAvailable(Some(info)));
+                                }
                             });
                         } else {
                             emit(BackendEvent::OutputDevicesLoaded {
@@ -2557,12 +2612,109 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                             }
                         });
                     }
+                    BackendCmd::UpdateMediaMetadata {
+                        title,
+                        artist,
+                        playing,
+                    } => {
+                        if let Some(ref bridge) = media_bridge {
+                            bridge.set_metadata(rustcloud_platform::MediaMetadata {
+                                title,
+                                artist,
+                                playing,
+                            });
+                        }
+                    }
+                    BackendCmd::SetMediaKeysEnabled(enabled) => {
+                        if let Some(ref bridge) = media_bridge {
+                            bridge.set_hotkeys_enabled(enabled);
+                        }
+                    }
+                    BackendCmd::CheckUpdates => {
+                        let api_upd = api.clone();
+                        let emit_upd = emit.clone();
+                        rt.spawn(async move {
+                            emit_upd(BackendEvent::UpdateAvailable(
+                                check_github_update(&api_upd).await,
+                            ));
+                        });
+                    }
+                    BackendCmd::DownloadUpdate(info) => {
+                        let emit_upd = emit.clone();
+                        let upd_dir = dir.join("updates");
+                        rt.spawn(async move {
+                            match download_and_verify_update(&info, &upd_dir, &emit_upd).await {
+                                Ok(zip_path) => emit_upd(BackendEvent::UpdateProgress {
+                                    progress: 1.0,
+                                    done_path: Some(zip_path),
+                                    error: None,
+                                }),
+                                Err(err) => {
+                                    logger::log_error("updater", &err);
+                                    emit_upd(BackendEvent::UpdateProgress {
+                                        progress: 0.0,
+                                        done_path: None,
+                                        error: Some(err),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    BackendCmd::InstallUpdate(zip_path) => {
+                        if let Err(err) = launch_update_swap(&zip_path) {
+                            logger::log_error("updater", &err);
+                            emit(BackendEvent::UpdateProgress {
+                                progress: 0.0,
+                                done_path: None,
+                                error: Some(err),
+                            });
+                        } else {
+                            std::process::exit(0);
+                        }
+                    }
+                    BackendCmd::DownloadVocalSep => {
+                        let models_dir = dir.join("models");
+                        let api_clone = api.clone();
+                        let emit_clone = emit.clone();
+                        emit(BackendEvent::VocalSepStatus {
+                            installed: find_vocal_sep_cli(&models_dir).is_some(),
+                            downloading: true,
+                            progress: 0.03,
+                            note: Some("Загрузка UVR модели...".to_owned()),
+                        });
+                        rt.spawn(async move {
+                            match download_vocal_sep_bundle(&api_clone, &models_dir, &emit_clone)
+                                .await
+                            {
+                                Ok(()) => {
+                                    let installed = find_vocal_sep_cli(&models_dir).is_some();
+                                    emit_clone(BackendEvent::VocalSepStatus {
+                                        installed,
+                                        downloading: false,
+                                        progress: if installed { 1.0 } else { 0.0 },
+                                        note: installed
+                                            .then(|| "Установлено: UVR_MDXNET_1_9703".to_owned()),
+                                    });
+                                }
+                                Err(err) => {
+                                    logger::log_error("vocal-sep", &err);
+                                    emit_clone(BackendEvent::VocalSepStatus {
+                                        installed: find_vocal_sep_cli(&models_dir).is_some(),
+                                        downloading: false,
+                                        progress: 0.0,
+                                        note: Some(err),
+                                    });
+                                }
+                            }
+                        });
+                    }
                     BackendCmd::StartTranscribe {
                         track_id,
                         duration_sec,
                         lang,
                         align_plain,
                         use_gigaam,
+                        use_vocal_sep,
                     } => {
                         if let Some(flag) = transcribe_cancel.take() {
                             flag.store(true, std::sync::atomic::Ordering::Release);
@@ -2610,9 +2762,21 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                 lines: Vec::new(),
                             },
                         });
+                        let sep_cli = use_vocal_sep
+                            .then(|| find_vocal_sep_cli(&models_dir))
+                            .flatten();
                         if let Some(local_path) = audio_path {
                             let plain_clone = align_plain.clone();
                             std::thread::spawn(move || {
+                                let (work_path, del_work) = if let Some((s_bin, s_mod)) = sep_cli {
+                                    separate_vocals_if_possible(
+                                        track_id, &s_bin, &s_mod, &local_path,
+                                    )
+                                    .map(|p| (p, true))
+                                    .unwrap_or((local_path, false))
+                                } else {
+                                    (local_path, false)
+                                };
                                 if let Some((bin, model, tokens)) = chosen_gigaam {
                                     run_gigaam_worker(
                                         track_id,
@@ -2621,8 +2785,8 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                         model,
                                         tokens,
                                         plain_clone,
-                                        local_path,
-                                        false,
+                                        work_path,
+                                        del_work,
                                         cancel,
                                         emit_clone,
                                         save_tx,
@@ -2635,8 +2799,8 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                         model,
                                         lang,
                                         plain_clone,
-                                        local_path,
-                                        false,
+                                        work_path,
+                                        del_work,
                                         cancel,
                                         emit_clone,
                                         save_tx,
@@ -2657,6 +2821,22 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                 match temp_path {
                                     Ok(path) => {
                                         std::thread::spawn(move || {
+                                            let work_path = if let Some((s_bin, s_mod)) = sep_cli {
+                                                match separate_vocals_if_possible(
+                                                    track_id, &s_bin, &s_mod, &path,
+                                                ) {
+                                                    Ok(voc) => {
+                                                        let _ = std::fs::remove_file(&path);
+                                                        voc
+                                                    }
+                                                    Err(err) => {
+                                                        logger::log_error("vocal-sep", &err);
+                                                        path
+                                                    }
+                                                }
+                                            } else {
+                                                path
+                                            };
                                             if let Some((bin, model, tokens)) = chosen_gigaam {
                                                 run_gigaam_worker(
                                                     track_id,
@@ -2665,7 +2845,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                                     model,
                                                     tokens,
                                                     align_plain,
-                                                    path,
+                                                    work_path,
                                                     true,
                                                     cancel,
                                                     emit_clone,
@@ -2679,7 +2859,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                                     model,
                                                     lang,
                                                     align_plain,
-                                                    path,
+                                                    work_path,
                                                     true,
                                                     cancel,
                                                     emit_clone,
@@ -4116,6 +4296,240 @@ fn find_exe_recursive(dir: &std::path::Path, target: &str, depth: u8) -> Option<
     None
 }
 
+fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let maj = parts.next()?.parse().ok()?;
+    let min = parts.next().unwrap_or("0").parse().ok()?;
+    let pat = parts.next().unwrap_or("0").parse().ok()?;
+    Some((maj, min, pat))
+}
+
+fn is_newer_version(latest_tag: &str, current_ver: &str) -> bool {
+    match (parse_semver(latest_tag), parse_semver(current_ver)) {
+        (Some(lat), Some(cur)) => lat > cur,
+        _ => false,
+    }
+}
+
+fn parse_sha256_for_asset(sums_txt: &str, asset_name: &str) -> Option<String> {
+    for line in sums_txt.lines() {
+        let mut cols = line.split_whitespace();
+        let hash = cols.next()?;
+        let name = cols.next()?.trim_start_matches('*');
+        if name.eq_ignore_ascii_case(asset_name)
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+async fn check_github_update(api: &SoundCloudClient) -> Option<UpdateInfo> {
+    let bytes = api.fetch_bytes(UPDATE_RELEASE_API).await.ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let tag = val.get("tag_name")?.as_str()?.trim().to_owned();
+    if !is_newer_version(&tag, env!("CARGO_PKG_VERSION")) {
+        return None;
+    }
+    let assets = val.get("assets")?.as_array()?;
+    let zip_url = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("rustcloud-win-x64.zip"))
+        })
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|v| v.as_str())?
+        .to_owned();
+    let sha256_url = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        })
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let body = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    Some(UpdateInfo {
+        version: tag.trim_start_matches(['v', 'V']).to_owned(),
+        tag,
+        body,
+        zip_url,
+        sha256_url,
+    })
+}
+
+async fn download_and_verify_update(
+    info: &UpdateInfo,
+    upd_dir: &std::path::Path,
+    emit: &(impl Fn(BackendEvent) + Send + Sync),
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(upd_dir).map_err(|e| format!("mkdir updates: {e}"))?;
+    let zip_path = upd_dir.join(format!("rustcloud-{}.zip", info.tag));
+    rustcloud_api::download_file_streaming(&info.zip_url, &zip_path, |frac| {
+        emit(BackendEvent::UpdateProgress {
+            progress: frac.clamp(0.02, 0.96),
+            done_path: None,
+            error: None,
+        });
+    })
+    .await?;
+    if let Some(ref sums_url) = info.sha256_url {
+        let sums_path = upd_dir.join("SHA256SUMS.txt");
+        rustcloud_api::download_file_streaming(sums_url, &sums_path, |_| {}).await?;
+        let sums_txt =
+            std::fs::read_to_string(&sums_path).map_err(|e| format!("read sha256: {e}"))?;
+        if let Some(expected) = parse_sha256_for_asset(&sums_txt, "rustcloud-win-x64.zip") {
+            let bytes = std::fs::read(&zip_path).map_err(|e| format!("read zip: {e}"))?;
+            let actual = sha256_hex(&bytes);
+            if actual != expected {
+                let _ = std::fs::remove_file(&zip_path);
+                return Err("SHA-256 mismatch — файл обновления удалён".to_owned());
+            }
+        }
+    }
+    Ok(zip_path)
+}
+
+fn launch_update_swap(zip_path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let parent = exe
+            .parent()
+            .ok_or_else(|| "exe has no parent dir".to_owned())?;
+        let stage = zip_path
+            .parent()
+            .unwrap_or(parent)
+            .join("rustcloud-extracted");
+        let _ = std::fs::remove_dir_all(&stage);
+        let script = format!(
+            "Start-Sleep -Milliseconds 900; \
+             Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force; \
+             Copy-Item -LiteralPath '{}' -Destination '{}' -Force; \
+             Start-Process -FilePath '{}'",
+            zip_path.display(),
+            stage.display(),
+            stage.join("rustcloud-app.exe").display(),
+            exe.display(),
+            exe.display()
+        );
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .spawn()
+            .map_err(|e| format!("spawn updater: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = zip_path;
+        Err("Автоустановка доступна только на Windows".to_owned())
+    }
+}
+
+fn find_vocal_sep_cli(models_dir: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
+    let model = models_dir.join(VOCAL_SEP_MODEL_FILE);
+    if !model.is_file() {
+        return None;
+    }
+    let sherpa_dir = models_dir.join("sherpa");
+    let bin = find_exe_recursive(&sherpa_dir, "sherpa-onnx-offline-source-separation.exe", 4)?;
+    Some((bin, model))
+}
+
+async fn download_vocal_sep_bundle(
+    api: &SoundCloudClient,
+    models_dir: &std::path::Path,
+    emit: &(impl Fn(BackendEvent) + Send + Sync),
+) -> Result<(), String> {
+    std::fs::create_dir_all(models_dir).map_err(|e| format!("mkdir models: {e}"))?;
+    let model_path = models_dir.join(VOCAL_SEP_MODEL_FILE);
+    if !model_path.is_file() {
+        rustcloud_api::download_file_streaming(VOCAL_SEP_MODEL_URL, &model_path, |frac| {
+            emit(BackendEvent::VocalSepStatus {
+                installed: false,
+                downloading: true,
+                progress: (frac * 0.80).clamp(0.02, 0.80),
+                note: Some("Загрузка UVR_MDXNET_1_9703.onnx...".to_owned()),
+            });
+        })
+        .await?;
+    }
+    if find_exe_recursive(
+        &models_dir.join("sherpa"),
+        "sherpa-onnx-offline-source-separation.exe",
+        4,
+    )
+    .is_none()
+    {
+        download_gigaam_bundle(api, models_dir, &|ev| {
+            if let BackendEvent::WhisperStatus { progress, note, .. } = ev {
+                emit(BackendEvent::VocalSepStatus {
+                    installed: false,
+                    downloading: true,
+                    progress: (0.80 + progress * 0.20).clamp(0.80, 0.99),
+                    note,
+                });
+            }
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+fn separate_vocals_if_possible(
+    track_id: u64,
+    bin: &std::path::Path,
+    model: &std::path::Path,
+    input_wav: &std::path::Path,
+) -> Result<PathBuf, String> {
+    let out_vocals = std::env::temp_dir().join(format!("rustcloud-vocals-{track_id}.wav"));
+    let out_acc = std::env::temp_dir().join(format!("rustcloud-acc-{track_id}.wav"));
+    let mut cmd = std::process::Command::new(bin);
+    if let Some(parent) = bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+        cmd.current_dir(parent);
+    }
+    let status = cmd
+        .arg(format!("--uvr-model={}", model.display()))
+        .arg(format!("--input-wav={}", input_wav.display()))
+        .arg(format!("--output-vocals-wav={}", out_vocals.display()))
+        .arg(format!("--output-accompaniment-wav={}", out_acc.display()))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("vocal-sep spawn: {e}"))?;
+    let _ = std::fs::remove_file(&out_acc);
+    if status.success() && out_vocals.is_file() {
+        Ok(out_vocals)
+    } else {
+        let _ = std::fs::remove_file(&out_vocals);
+        Err(format!("vocal-sep exited with {status}"))
+    }
+}
+
 fn find_gigaam_cli(models_dir: &std::path::Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let model = models_dir.join(GIGAAM_MODEL_FILE);
     let tokens = models_dir.join(GIGAAM_TOKENS_FILE);
@@ -4776,5 +5190,25 @@ mod tests {
         let ranges = chunk_ranges_quiet_valley(&samples, rate);
         assert_eq!(ranges.len(), 2);
         assert!((ranges[0].1 as isize - (rate * 21 + rate / 5) as isize).abs() < rate as isize / 2);
+    }
+
+    #[test]
+    fn semver_and_sha256_helpers_work() {
+        assert!(is_newer_version("v0.2.0", "0.1.0"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(!is_newer_version("v0.1.0", "0.1.0"));
+        assert!(!is_newer_version("v0.0.9", "0.1.0"));
+
+        let hash = "a".repeat(64);
+        let sums = format!("{hash}  rustcloud-win-x64.zip\n");
+        assert_eq!(
+            parse_sha256_for_asset(&sums, "rustcloud-win-x64.zip").as_deref(),
+            Some(hash.as_str())
+        );
+        assert_eq!(parse_sha256_for_asset(&sums, "other.zip"), None);
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

@@ -153,16 +153,19 @@ impl MockServer {
             while !stop_for_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                        if let Some(request) = read_request(&mut stream) {
-                            requests_for_thread
-                                .lock()
-                                .expect("requests lock")
-                                .push(request.clone());
-                            let response = handler(&request, &base_for_thread);
-                            let _ = write_response(&mut stream, &response);
-                        }
+                        let reqs = Arc::clone(&requests_for_thread);
+                        let handler = Arc::clone(&handler);
+                        let base = base_for_thread.clone();
+                        thread::spawn(move || {
+                            let _ = stream.set_nodelay(true);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                            if let Some(request) = read_request(&mut stream) {
+                                reqs.lock().expect("requests lock").push(request.clone());
+                                let response = handler(&request, &base);
+                                let _ = write_response(&mut stream, &response);
+                            }
+                        });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));

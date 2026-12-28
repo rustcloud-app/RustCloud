@@ -6,6 +6,7 @@ members = [
     "crates/rustcloud-storage",
     "crates/rustcloud-api",
     "crates/rustcloud-audio",
+    "crates/rustcloud-platform",
     "crates/rustcloud-app",
     "crates/rustcloud-auth",
 ]
@@ -23,6 +24,7 @@ rustcloud-core = { path = "crates/rustcloud-core" }
 rustcloud-storage = { path = "crates/rustcloud-storage" }
 rustcloud-api = { path = "crates/rustcloud-api" }
 rustcloud-audio = { path = "crates/rustcloud-audio" }
+rustcloud-platform = { path = "crates/rustcloud-platform" }
 rustcloud-theme = { path = "crates/rustcloud-theme" }
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "ogg", "vorbis", "flac", "wav", "pcm", "isomp4"] }
 cpal = "0.15"

@@ -97,6 +97,10 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         body_row = body_row.child(karaoke_overlay(s, p));
     }
 
+    if s.update_modal_open && s.update_info.is_some() {
+        body_row = body_row.child(update_modal(s, p));
+    }
+
     if !s.boot_done {
         body_row = body_row.child(boot_overlay(s, p));
     }
@@ -703,8 +707,71 @@ fn sidebar(s: &State, p: Palette) -> El {
 
     bar = bar.child(el().grow(1.0));
 
-    // Compact profile card (banner + avatar + nickname + stats) above Settings when expanded.
+    // Compact update progress strip + profile card above Settings when expanded.
     let mut footer = col().w_full().gap(8.0);
+    if !s.sidebar_collapsed
+        && let Some(ref upd) = s.update_info
+        && s.update_minimized
+    {
+        let pct = (s.update_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let label = if s.update_ready_path.is_some() {
+            format!("v{} готова к установке", upd.version)
+        } else if s.update_downloading {
+            format!("v{} · {}%", upd.version, pct)
+        } else {
+            format!("Доступна v{}", upd.version)
+        };
+        let mut strip = col()
+            .key("sidebar-update-strip")
+            .role("button")
+            .label("Открыть окно обновления")
+            .focusable(true)
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(6.0)
+            .radius(radius::MD)
+            .fill(rgba(p.accent_soft))
+            .border(0.5, rgba(p.accent.with_alpha(90)))
+            .hover(rgba(p.accent.with_alpha(48)))
+            .on_press(|s: &mut State| {
+                s.update_minimized = false;
+                s.update_modal_open = true;
+            })
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        text(label)
+                            .font(ty::CAPTION_MEDIUM)
+                            .color(rgba(p.accent))
+                            .single_line()
+                            .truncate_fade(),
+                    )
+                    .child(
+                        icon(&icons::DOWNLOAD, 12.0)
+                            .color(rgba(p.accent))
+                            .a11y_hidden(),
+                    ),
+            );
+        if s.update_downloading {
+            strip = strip.child(
+                el().w_full()
+                    .h(4.0)
+                    .radius(2.0)
+                    .fill(rgba(p.bg_active))
+                    .child(
+                        el().w((192.0 * s.update_progress.clamp(0.0, 1.0)).max(6.0))
+                            .h(4.0)
+                            .radius(2.0)
+                            .fill(rgba(p.accent)),
+                    ),
+            );
+        }
+        footer = footer.child(strip);
+    }
     if !s.sidebar_collapsed
         && let Some(ref prof) = s.profile
     {
@@ -3635,6 +3702,52 @@ fn settings_shell(s: &State, p: Palette) -> El {
         .child(el().h(0.5).mx(10.0).my(6.0).fill(rgba(p.line_subtle)))
         .child(
             row()
+                .key("set-check-updates")
+                .role("button")
+                .label("Проверить обновления")
+                .focusable(true)
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .gap(9.0)
+                .center_y()
+                .radius(radius::MD)
+                .hover(rgba(p.bg_hover))
+                .on_press(|s: &mut State| {
+                    if s.update_info.is_some() {
+                        s.update_minimized = false;
+                        s.update_modal_open = true;
+                    } else {
+                        s.check_updates();
+                    }
+                })
+                .child(
+                    icon(&icons::REFRESH, 14.0)
+                        .color(rgba(if s.update_info.is_some() {
+                            p.accent
+                        } else {
+                            p.text_3
+                        }))
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(
+                        s.update_status_note
+                            .clone()
+                            .unwrap_or_else(|| "Обновления".to_owned()),
+                    )
+                    .font(ty::UI_MEDIUM)
+                    .color(rgba(if s.update_info.is_some() {
+                        p.accent
+                    } else {
+                        p.text_2
+                    }))
+                    .single_line()
+                    .truncate_fade(),
+                ),
+        )
+        .child(
+            row()
                 .key("set-report-bug")
                 .role("button")
                 .label("Нашёл баг")
@@ -3884,6 +3997,66 @@ fn settings_section_body(s: &State, p: Palette) -> El {
                 ))
                 .child(settings_group(
                     p,
+                    "Отделение вокала (UVR)",
+                    vec![
+                        settings_row(
+                            p,
+                            "Использовать перед распознаванием",
+                            "Снижает влияние баса и бита на плотных треках.",
+                            tactile_switch(
+                                p,
+                                "set-vocal-sep",
+                                "Отделять вокал",
+                                s.use_vocal_sep,
+                                |s| s.use_vocal_sep = !s.use_vocal_sep,
+                            ),
+                        ),
+                        settings_row(
+                            p,
+                            "Модель UVR",
+                            &if s.vocal_sep_downloading {
+                                format!(
+                                    "{}% · {}",
+                                    (s.vocal_sep_progress.clamp(0.0, 1.0) * 100.0).round() as u32,
+                                    s.vocal_sep_note.as_deref().unwrap_or("Загрузка...")
+                                )
+                            } else if s.vocal_sep_installed {
+                                s.vocal_sep_note
+                                    .clone()
+                                    .unwrap_or_else(|| "Установлено".to_owned())
+                            } else {
+                                s.vocal_sep_note.clone().unwrap_or_else(|| {
+                                    "Не установлено · UVR_MDXNET_1_9703.onnx".to_owned()
+                                })
+                            },
+                            if s.vocal_sep_downloading {
+                                el().w(140.0)
+                                    .h(6.0)
+                                    .radius(3.0)
+                                    .fill(rgba(p.bg_active))
+                                    .child(
+                                        el().w(
+                                            (140.0 * s.vocal_sep_progress.clamp(0.0, 1.0)).max(6.0)
+                                        )
+                                        .h(6.0)
+                                        .radius(3.0)
+                                        .fill(rgba(p.accent)),
+                                    )
+                            } else {
+                                pill_btn(
+                                    p,
+                                    "set-vocal-sep-dl",
+                                    "Скачать модель",
+                                    !s.vocal_sep_installed,
+                                    32.0,
+                                    |s| s.send_cmd(BackendCmd::DownloadVocalSep),
+                                )
+                            },
+                        ),
+                    ],
+                ))
+                .child(settings_group(
+                    p,
                     "Кэш текстов",
                     vec![settings_row(
                         p,
@@ -4074,9 +4247,7 @@ fn settings_section_body(s: &State, p: Palette) -> El {
                                 "set-media",
                                 "Глобальные медиа-клавиши",
                                 s.media_keys,
-                                |s| {
-                                    s.media_keys = !s.media_keys;
-                                },
+                                |s| s.toggle_media_keys(),
                             ),
                         ),
                         audio_device_dropdown(s, p),
@@ -6622,6 +6793,139 @@ fn eq_style_h_slider(
 }
 
 /// Modal dialog for creating a new SoundCloud playlist (`B2`).
+fn update_modal(s: &State, p: Palette) -> El {
+    let Some(ref info) = s.update_info else {
+        return el();
+    };
+    let pct = (s.update_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let body_txt = if info.body.is_empty() {
+        "Список изменений не указан.".to_owned()
+    } else {
+        info.body.clone()
+    };
+    el().key("update-modal")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(Color::BLACK.alpha(0.58))
+        .center()
+        .child(
+            col()
+                .w(440.0)
+                .padding(22.0)
+                .gap(14.0)
+                .radius(radius::CANVAS)
+                .fill(rgba(p.bg_elevated))
+                .border(0.75, rgba(p.line_strong))
+                .shadow(10.0, 32.0, rgba(p.shadow_dock))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            col()
+                                .gap(2.0)
+                                .child(
+                                    text(format!("Доступно обновление v{}", info.version))
+                                        .font(ty::SECTION_TITLE)
+                                        .color(rgba(p.text_1)),
+                                )
+                                .child(
+                                    text(format!("Текущая версия: v{}", env!("CARGO_PKG_VERSION")))
+                                        .font(ty::MONO_MICRO)
+                                        .color(rgba(p.text_3)),
+                                ),
+                        )
+                        .child(icon_btn(
+                            IconBtn {
+                                key: "upd-minimize".into(),
+                                label: "Свернуть в сайдбар",
+                                glyph: &icons::WIN_MIN,
+                                size: 12.0,
+                                box_size: 28.0,
+                                fg: rgba(p.text_2),
+                                hover_bg: rgba(p.text_1.with_alpha(18)),
+                            },
+                            |s| {
+                                s.update_minimized = true;
+                                s.update_modal_open = false;
+                            },
+                        )),
+                )
+                .child(
+                    el().w_full()
+                        .max_h(160.0)
+                        .px(12.0)
+                        .py(10.0)
+                        .radius(radius::MD)
+                        .fill(rgba(p.bg_canvas))
+                        .border(0.5, rgba(p.line_subtle))
+                        .scroll(ScrollSpec::default())
+                        .child(text(body_txt).font(ty::CAPTION).color(rgba(p.text_2))),
+                )
+                .child(if s.update_downloading {
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .child(
+                                    text("Загрузка и проверка SHA-256...")
+                                        .font(ty::CAPTION)
+                                        .color(rgba(p.text_2)),
+                                )
+                                .child(
+                                    text(format!("{pct}%"))
+                                        .font(ty::MONO_MICRO)
+                                        .color(rgba(p.accent)),
+                                ),
+                        )
+                        .child(
+                            el().w_full()
+                                .h(6.0)
+                                .radius(3.0)
+                                .fill(rgba(p.bg_active))
+                                .child(
+                                    el().w((396.0 * s.update_progress.clamp(0.0, 1.0)).max(8.0))
+                                        .h(6.0)
+                                        .radius(3.0)
+                                        .fill(rgba(p.accent)),
+                                ),
+                        )
+                } else if let Some(ref note) = s.update_status_note {
+                    text(note.clone()).font(ty::CAPTION).color(rgba(p.text_3))
+                } else {
+                    el()
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .justify_end()
+                        .gap(8.0)
+                        .child(pill_btn(p, "upd-later", "Позже", false, 32.0, |s| {
+                            s.update_modal_open = false;
+                        }))
+                        .child(if s.update_ready_path.is_some() {
+                            pill_btn(p, "upd-install", "Установить", true, 32.0, |s| {
+                                s.install_ready_update()
+                            })
+                        } else if s.update_downloading {
+                            pill_btn(p, "upd-hide", "Свернуть", false, 32.0, |s| {
+                                s.update_minimized = true;
+                                s.update_modal_open = false;
+                            })
+                        } else {
+                            pill_btn(p, "upd-download", "Скачать", true, 32.0, |s| {
+                                s.start_update_download()
+                            })
+                        }),
+                ),
+        )
+}
+
 fn create_playlist_modal(s: &State, p: Palette) -> El {
     let mut card = col()
         .w(480.0)

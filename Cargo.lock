@@ -3209,9 +3209,11 @@ dependencies = [
  "rustcloud-api",
  "rustcloud-audio",
  "rustcloud-core",
+ "rustcloud-platform",
  "rustcloud-storage",
  "rustcloud-theme",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 
@@ -3237,6 +3239,13 @@ dependencies = [
 [[package]]
 name = "rustcloud-core"
 version = "0.1.0"
+
+[[package]]
+name = "rustcloud-platform"
+version = "0.1.0"
+dependencies = [
+ "windows 0.60.0",
+]
 
 [[package]]
 name = "rustcloud-storage"

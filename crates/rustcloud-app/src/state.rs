@@ -487,6 +487,20 @@ pub struct State {
     pub gigaam_downloading: bool,
     pub gigaam_dl_progress: f32,
     pub gigaam_status_note: Option<String>,
+    pub use_vocal_sep: bool,
+    pub vocal_sep_installed: bool,
+    pub vocal_sep_downloading: bool,
+    pub vocal_sep_progress: f32,
+    pub vocal_sep_note: Option<String>,
+    pub update_info: Option<crate::backend::UpdateInfo>,
+    pub update_modal_open: bool,
+    pub update_minimized: bool,
+    pub update_downloading: bool,
+    pub update_progress: f32,
+    pub update_ready_path: Option<std::path::PathBuf>,
+    pub update_status_note: Option<String>,
+    pub last_smtc_sig: (u64, bool),
+    pub pending_resume_seek: Option<(u64, f32)>,
     /// Temporary per-run override dropdown next to "Распознать" (never mutates Settings defaults).
     pub lyrics_run_menu_open: bool,
     pub lyrics_run_model: Option<u8>,
@@ -643,6 +657,20 @@ impl Default for State {
             gigaam_downloading: false,
             gigaam_dl_progress: 0.0,
             gigaam_status_note: None,
+            use_vocal_sep: false,
+            vocal_sep_installed: false,
+            vocal_sep_downloading: false,
+            vocal_sep_progress: 0.0,
+            vocal_sep_note: None,
+            update_info: None,
+            update_modal_open: false,
+            update_minimized: false,
+            update_downloading: false,
+            update_progress: 0.0,
+            update_ready_path: None,
+            update_status_note: None,
+            last_smtc_sig: (0, false),
+            pending_resume_seek: None,
             lyrics_run_menu_open: false,
             lyrics_run_model: None,
             lyrics_run_lang: None,
@@ -859,6 +887,15 @@ impl State {
                 is_hls,
                 duration_sec,
             });
+            if duration_sec > 900
+                && let Some(&saved) = self.resume_positions.get(&track_id)
+                && (0.02..0.95).contains(&saved)
+            {
+                self.pending_resume_seek = Some((track_id, saved));
+                self.progress = saved;
+            } else {
+                self.pending_resume_seek = None;
+            }
             self.details_req_id = self.details_req_id.wrapping_add(1);
             let req_id = self.details_req_id;
             self.send_cmd(BackendCmd::LoadTrackDetails {
@@ -1977,6 +2014,16 @@ impl State {
                     return;
                 }
                 self.playing = playing;
+                if let Some((rtid, rpos)) = self.pending_resume_seek
+                    && rtid == track_id
+                    && duration_secs > 1.0
+                {
+                    self.pending_resume_seek = None;
+                    let target = (rpos * duration_secs).clamp(0.0, duration_secs - 1.0);
+                    self.progress = (target / duration_secs).clamp(0.0, 1.0);
+                    self.seek_lock_until = self.clock_secs + 1.0;
+                    self.send_cmd(BackendCmd::Seek(target));
+                }
                 if duration_secs > 0.5 {
                     if !self.scrubbing && self.clock_secs >= self.seek_lock_until {
                         self.progress = (position_secs / duration_secs).clamp(0.0, 1.0);
@@ -2031,6 +2078,59 @@ impl State {
                 self.gigaam_downloading = downloading;
                 self.gigaam_dl_progress = progress;
                 self.gigaam_status_note = note;
+            }
+            BackendEvent::VocalSepStatus {
+                installed,
+                downloading,
+                progress,
+                note,
+            } => {
+                self.vocal_sep_installed = installed;
+                self.vocal_sep_downloading = downloading;
+                self.vocal_sep_progress = progress;
+                self.vocal_sep_note = note;
+            }
+            BackendEvent::MediaKey(ev) => {
+                use rustcloud_platform::PlatformMediaEvent;
+                if self.media_keys {
+                    match ev {
+                        PlatformMediaEvent::PlayPause => self.toggle_playing(),
+                        PlatformMediaEvent::Play if !self.playing => self.toggle_playing(),
+                        PlatformMediaEvent::Pause | PlatformMediaEvent::Stop if self.playing => {
+                            self.toggle_playing()
+                        }
+                        PlatformMediaEvent::Next => self.step_track(1),
+                        PlatformMediaEvent::Previous => self.step_track(-1),
+                        _ => {}
+                    }
+                }
+            }
+            BackendEvent::UpdateAvailable(info) => {
+                if let Some(upd) = info {
+                    self.update_status_note = Some(format!("Доступна версия v{}", upd.version));
+                    let open = !self.update_minimized;
+                    self.update_info = Some(upd);
+                    self.update_modal_open = open;
+                } else if self.update_modal_open {
+                    self.update_status_note = Some("Установлена последняя версия".to_owned());
+                } else {
+                    self.update_status_note = Some("Обновлений нет".to_owned());
+                }
+            }
+            BackendEvent::UpdateProgress {
+                progress,
+                done_path,
+                error,
+            } => {
+                self.update_progress = progress;
+                if let Some(err) = error {
+                    self.update_downloading = false;
+                    self.update_status_note = Some(err);
+                } else if let Some(path) = done_path {
+                    self.update_downloading = false;
+                    self.update_ready_path = Some(path);
+                    self.update_status_note = Some("Готово к установке".to_owned());
+                }
             }
             BackendEvent::LyricsCacheCleared => {
                 self.lyrics = LyricsStatus::Idle;
@@ -2098,7 +2198,37 @@ impl State {
             lang,
             align_plain,
             use_gigaam: eff_model == 3,
+            use_vocal_sep: self.use_vocal_sep,
         });
+    }
+
+    pub fn toggle_media_keys(&mut self) {
+        self.media_keys = !self.media_keys;
+        if self.cmd_tx.is_some() {
+            self.send_cmd(BackendCmd::SetMediaKeysEnabled(self.media_keys));
+        }
+    }
+
+    pub fn check_updates(&mut self) {
+        self.update_status_note = Some("Проверка...".to_owned());
+        if self.cmd_tx.is_some() {
+            self.send_cmd(BackendCmd::CheckUpdates);
+        }
+    }
+
+    pub fn start_update_download(&mut self) {
+        if let Some(info) = self.update_info.clone() {
+            self.update_downloading = true;
+            self.update_progress = 0.02;
+            self.update_status_note = Some(format!("Загрузка v{}...", info.version));
+            self.send_cmd(BackendCmd::DownloadUpdate(info));
+        }
+    }
+
+    pub fn install_ready_update(&mut self) {
+        if let Some(path) = self.update_ready_path.clone() {
+            self.send_cmd(BackendCmd::InstallUpdate(path));
+        }
     }
 
     pub fn export_current_lyrics(&mut self) {
@@ -2866,6 +2996,22 @@ impl State {
         }
         if self.tick_lyrics() {
             changed = true;
+        }
+        if self.cmd_tx.is_some() {
+            let (id, title, artist) = {
+                let cur = self.current_track();
+                (cur.id, cur.title.clone(), cur.artist.clone())
+            };
+            let sig = (id, self.playing);
+            if sig != self.last_smtc_sig {
+                self.last_smtc_sig = sig;
+                let playing = self.playing;
+                self.send_cmd(BackendCmd::UpdateMediaMetadata {
+                    title,
+                    artist,
+                    playing,
+                });
+            }
         }
         if self.palette_open && (self.search_loading || self.resolve_loading) && animate_ui {
             changed = true;
@@ -3771,5 +3917,25 @@ mod tests {
             }
             other => panic!("unexpected cmd: {other:?}"),
         }
+    }
+
+    #[test]
+    fn long_track_resume_sets_pending_seek_only_over_15_min() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut s = State {
+            cmd_tx: Some(tx),
+            ..Default::default()
+        };
+        let id = s.queue[0].id;
+        s.queue[0].duration_sec = 1_200;
+        s.progress = 0.0;
+        s.resume_positions.insert(id, 0.35);
+        s.start_active_queue_track(false);
+        assert_eq!(s.pending_resume_seek, Some((id, 0.35)));
+        assert!((s.progress - 0.35).abs() < 0.001);
+
+        s.queue[0].duration_sec = 200;
+        s.start_active_queue_track(false);
+        assert_eq!(s.pending_resume_seek, None);
     }
 }
