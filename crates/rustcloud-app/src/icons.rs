@@ -345,7 +345,7 @@ pub static COLLAPSE: Icon = Icon {
 pub static BADGE: Icon = Icon {
     name: "badge",
     view: 16.0,
-    body: r##"<path d="M8 1.5l1.9 1.1 2.2-.1 1 1.9 1.9 1.1-.1 2.2 1.1 1.9-1.1 1.9.1 2.2-1.9 1.1-1 1.9-2.2-.1L8 14.5l-1.9-1.1-2.2.1-1-1.9-1.9-1.1.1-2.2L1 8l1.1-1.9-.1-2.2 1.9-1.1 1-1.9 2.2.1L8 1.5z" fill="currentColor"/><path d="M5.4 8.1l1.8 1.8 3.5-3.6" stroke="#121212" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"##,
+    body: r#"<circle cx="8" cy="8" r="6.5" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="1.25"/><path d="M5.2 8.2l1.9 1.9 3.7-3.9" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
 // Minimal placeholder disc glyph for tracks and square mix cards before real cover art loads.

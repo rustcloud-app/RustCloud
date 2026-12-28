@@ -6879,17 +6879,72 @@ fn eq_style_h_slider(
         .child(bay)
 }
 
-/// Modal dialog for creating a new SoundCloud playlist (`B2`).
+/// Modal dialog showing available OTA update release notes, progress, and actions.
 fn update_modal(s: &State, p: Palette) -> El {
     let Some(ref info) = s.update_info else {
         return el();
     };
     let pct = (s.update_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
-    let body_txt = if info.body.is_empty() {
-        "Список изменений не указан.".to_owned()
+    let mut notes = col().w_full().min_w(0.0).gap(6.0);
+    let raw_body = info.body.trim();
+    if raw_body.is_empty() {
+        notes = notes.child(
+            text("Список изменений не указан.")
+                .font(ty::CAPTION)
+                .color(rgba(p.text_2))
+                .w_full(),
+        );
     } else {
-        info.body.clone()
-    };
+        for raw_line in raw_body.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                notes = notes.child(el().h(4.0));
+                continue;
+            }
+            if let Some(heading) = line
+                .strip_prefix("### ")
+                .or_else(|| line.strip_prefix("## "))
+                .or_else(|| line.strip_prefix("# "))
+            {
+                notes = notes.child(
+                    text(heading.trim().to_owned())
+                        .font(ty::UI_MEDIUM)
+                        .color(rgba(p.text_1))
+                        .w_full(),
+                );
+            } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+                notes = notes.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .child(
+                            el().w(4.0)
+                                .h(4.0)
+                                .mt(7.0)
+                                .radius(2.0)
+                                .shrink()
+                                .fill(rgba(p.accent))
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(item.trim().to_owned())
+                                .font(ty::CAPTION)
+                                .color(rgba(p.text_2))
+                                .grow(1.0)
+                                .min_w(0.0),
+                        ),
+                );
+            } else {
+                notes = notes.child(
+                    text(line.to_owned())
+                        .font(ty::CAPTION)
+                        .color(rgba(p.text_2))
+                        .w_full(),
+                );
+            }
+        }
+    }
     el().key("update-modal")
         .absolute(0.0, 0.0)
         .w_full()
@@ -6898,7 +6953,7 @@ fn update_modal(s: &State, p: Palette) -> El {
         .center()
         .child(
             col()
-                .w(440.0)
+                .w(520.0)
                 .padding(22.0)
                 .gap(14.0)
                 .radius(radius::CANVAS)
@@ -6942,14 +6997,26 @@ fn update_modal(s: &State, p: Palette) -> El {
                 )
                 .child(
                     el().w_full()
-                        .max_h(160.0)
-                        .px(12.0)
-                        .py(10.0)
+                        .min_w(0.0)
+                        .h(220.0)
                         .radius(radius::MD)
                         .fill(rgba(p.bg_canvas))
                         .border(0.5, rgba(p.line_subtle))
-                        .scroll(ScrollSpec::default())
-                        .child(text(body_txt).font(ty::CAPTION).color(rgba(p.text_2))),
+                        .clip_rounded(radius::MD)
+                        .child(
+                            col()
+                                .key("upd-notes-scroll")
+                                .w_full()
+                                .h_full()
+                                .min_w(0.0)
+                                .px(14.0)
+                                .py(12.0)
+                                .scroll(ScrollSpec {
+                                    stick_bottom: false,
+                                })
+                                .scroll_edge_fade(14.0)
+                                .child(notes),
+                        ),
                 )
                 .child(if s.update_downloading {
                     col()
@@ -6976,14 +7043,17 @@ fn update_modal(s: &State, p: Palette) -> El {
                                 .radius(3.0)
                                 .fill(rgba(p.bg_active))
                                 .child(
-                                    el().w((396.0 * s.update_progress.clamp(0.0, 1.0)).max(8.0))
+                                    el().w((476.0 * s.update_progress.clamp(0.0, 1.0)).max(8.0))
                                         .h(6.0)
                                         .radius(3.0)
                                         .fill(rgba(p.accent)),
                                 ),
                         )
                 } else if let Some(ref note) = s.update_status_note {
-                    text(note.clone()).font(ty::CAPTION).color(rgba(p.text_3))
+                    text(note.clone())
+                        .font(ty::CAPTION)
+                        .color(rgba(p.text_3))
+                        .w_full()
                 } else {
                     el()
                 })
