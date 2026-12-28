@@ -1193,6 +1193,15 @@ impl SoundCloudClient {
         read_lock(&self.last_error_detail).clone()
     }
 
+    /// Fetches a community-curated `.lrc` file for `track_id` from `rustcloud-app/lyrics`.
+    pub async fn fetch_community_lrc(
+        &self,
+        track_id: u64,
+        duration_sec: u32,
+    ) -> Option<rustcloud_core::LyricsDoc> {
+        crate::lyrics::fetch_community_lrc(&self.http, track_id, duration_sec).await
+    }
+
     /// Searches online lyrics sources (`lrclib.net` primary, NetEase public API fallback).
     pub async fn fetch_lyrics(
         &self,

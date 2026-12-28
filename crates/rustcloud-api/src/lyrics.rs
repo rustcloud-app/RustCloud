@@ -14,6 +14,38 @@ use serde::Deserialize;
 const DURATION_TOLERANCE_SEC: i64 = 3;
 const STRICT_DURATION_TOLERANCE_SEC: i64 = 2;
 
+/// Raw CDN base for the community-curated `.lrc` repository keyed by SoundCloud `track_id`.
+pub const COMMUNITY_LRC_RAW_BASE: &str =
+    "https://raw.githubusercontent.com/rustcloud-app/lyrics/main/tracks";
+
+/// Fetches a community `.lrc` file by exact numeric SoundCloud `track_id`.
+/// Returns `None` on 404, network error, timeout (3 s), or empty content.
+pub async fn fetch_community_lrc(
+    http: &reqwest::Client,
+    track_id: u64,
+    duration_sec: u32,
+) -> Option<LyricsDoc> {
+    if track_id == 0 {
+        return None;
+    }
+    let url = format!("{COMMUNITY_LRC_RAW_BASE}/{track_id}.lrc");
+    let resp = http
+        .get(&url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let raw = resp.text().await.ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let doc = parse_lrc(&raw, "community", duration_sec.saturating_mul(1000));
+    (!doc.lines.is_empty()).then_some(doc)
+}
+
 #[derive(Debug, Deserialize)]
 struct LrclibItem {
     #[serde(default, rename = "trackName")]

@@ -3,6 +3,7 @@
 //! Snapshot: `cargo run -p rustcloud-app -- --snap out/rune-home.png --scene home`
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
 #[cfg(feature = "test-harness")]

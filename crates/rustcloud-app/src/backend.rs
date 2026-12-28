@@ -49,6 +49,10 @@ const VOCAL_SEP_MODEL_FILE: &str = "UVR_MDXNET_1_9703.onnx";
 const VOCAL_SEP_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/UVR_MDXNET_1_9703.onnx";
 const UPDATE_RELEASE_API: &str =
     "https://api.github.com/repos/rustcloud-app/RustCloud/releases/latest";
+const ROLES_URL: &str = "https://raw.githubusercontent.com/rustcloud-app/roles/main/roles.json";
+const SETTING_ROLES_JSON: &str = "community_roles_json";
+const SETTING_ROLES_FETCHED_AT: &str = "community_roles_fetched_at";
+const ROLES_TTL_SECS: i64 = 24 * 60 * 60;
 
 /// Available GitHub release metadata for the in-app OTA updater.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +333,7 @@ pub enum BackendCmd {
         artist: String,
         title: String,
         duration_sec: u32,
+        community_sync: bool,
     },
     ResetLyricsToLrclib {
         track_id: u64,
@@ -539,6 +544,7 @@ pub enum BackendEvent {
         user_id: u64,
         following: bool,
     },
+    RolesLoaded(std::collections::HashMap<u64, String>),
 }
 
 pub struct BackendHandle {
@@ -944,6 +950,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                 mpsc::channel::<(u64, u64, String, HlsSegmentStream)>();
             let (head_tx, head_rx) = mpsc::channel::<(u64, String, Vec<u8>)>();
             let (lyrics_save_tx, lyrics_save_rx) = mpsc::channel::<(u64, LyricsDoc)>();
+            let (roles_save_tx, roles_save_rx) = mpsc::channel::<String>();
             let (like_fallback_tx, like_fallback_rx) = mpsc::channel::<(u64, bool)>();
             let (hydrate_tx, hydrate_rx) =
                 mpsc::channel::<(u64, Vec<rustcloud_api::ApiTrack>)>();
@@ -965,6 +972,16 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                 while let Ok((tid, doc)) = lyrics_save_rx.try_recv() {
                     if let Some(ref d) = db {
                         let _ = d.put_lyrics(TrackId(tid), &doc.source, doc.synced, &doc.raw_lrc);
+                    }
+                }
+                while let Ok(raw_roles) = roles_save_rx.try_recv() {
+                    if let Some(ref d) = db {
+                        let now_ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|v| v.as_secs() as i64)
+                            .unwrap_or(0);
+                        let _ = d.set_setting_raw(SETTING_ROLES_JSON, &raw_roles);
+                        let _ = d.set_setting_raw(SETTING_ROLES_FETCHED_AT, &now_ts.to_string());
                     }
                 }
                 while let Ok((tid, liked)) = like_fallback_rx.try_recv() {
@@ -1328,6 +1345,43 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                     emit_upd(BackendEvent::UpdateAvailable(Some(info)));
                                 }
                             });
+                            let now_ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|v| v.as_secs() as i64)
+                                .unwrap_or(0);
+                            let cached_roles = db
+                                .get_setting_raw(SETTING_ROLES_JSON)
+                                .ok()
+                                .flatten()
+                                .unwrap_or_default();
+                            if !cached_roles.is_empty() {
+                                let map = parse_roles_json(&cached_roles);
+                                if !map.is_empty() {
+                                    emit(BackendEvent::RolesLoaded(map));
+                                }
+                            }
+                            let fetched_at = db
+                                .get_setting_raw(SETTING_ROLES_FETCHED_AT)
+                                .ok()
+                                .flatten()
+                                .and_then(|s| s.trim().parse::<i64>().ok())
+                                .unwrap_or(0);
+                            if cached_roles.is_empty() || now_ts.saturating_sub(fetched_at) >= ROLES_TTL_SECS {
+                                let api_roles = api.clone();
+                                let emit_roles = emit.clone();
+                                let save_roles = roles_save_tx.clone();
+                                rt.spawn(async move {
+                                    if let Ok(bytes) = api_roles.fetch_bytes(ROLES_URL).await
+                                        && let Ok(raw) = String::from_utf8(bytes)
+                                    {
+                                        let map = parse_roles_json(&raw);
+                                        if !map.is_empty() {
+                                            let _ = save_roles.send(raw);
+                                            emit_roles(BackendEvent::RolesLoaded(map));
+                                        }
+                                    }
+                                });
+                            }
                         } else {
                             emit(BackendEvent::OutputDevicesLoaded {
                                 devices: AudioEngine::list_output_devices(),
@@ -1586,8 +1640,8 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                     }
                     BackendCmd::OpenSystemBrowserSignin => {
                         #[cfg(target_os = "windows")]
-                        let _ = std::process::Command::new("cmd")
-                            .args(["/C", "start", "", "https://soundcloud.com/signin"])
+                        let _ = std::process::Command::new("rundll32")
+                            .args(["url.dll,FileProtocolHandler", "https://soundcloud.com/signin"])
                             .spawn();
                         #[cfg(not(target_os = "windows"))]
                         let _ = std::process::Command::new("xdg-open")
@@ -1602,8 +1656,8 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                         let Some(path) = helper_path.filter(|p| p.exists()) else {
                             // Fallback cleanly to the system browser when helper binary isn't built yet.
                             #[cfg(target_os = "windows")]
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/C", "start", "", "https://soundcloud.com/signin"])
+                            let _ = std::process::Command::new("rundll32")
+                                .args(["url.dll,FileProtocolHandler", "https://soundcloud.com/signin"])
                                 .spawn();
                             emit(BackendEvent::AuthStatus {
                                 username: None,
@@ -2260,6 +2314,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                         artist,
                         title,
                         duration_sec,
+                        community_sync,
                     } => {
                         let dur_ms = duration_sec.saturating_mul(1000);
                         if let Some(ref d) = db
@@ -2282,7 +2337,22 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                         let emit_clone = emit.clone();
                         let save_tx = lyrics_save_tx.clone();
                         rt.spawn(async move {
-                            match api_clone.fetch_lyrics(&artist, &title, duration_sec).await {
+                            let found = if community_sync {
+                                api_clone
+                                    .fetch_community_lrc(track_id, duration_sec)
+                                    .await
+                            } else {
+                                None
+                            };
+                            let found = match found {
+                                Some(doc) => Some(doc),
+                                None => {
+                                    api_clone
+                                        .fetch_lyrics(&artist, &title, duration_sec)
+                                        .await
+                                }
+                            };
+                            match found {
                                 Some(doc) => {
                                     let _ = save_tx.send((track_id, doc.clone()));
                                     emit_clone(BackendEvent::LyricsUpdated {
@@ -3113,8 +3183,9 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                         if url.starts_with("https://") {
                             #[cfg(target_os = "windows")]
                             {
-                                let _ = std::process::Command::new("cmd")
-                                    .args(["/C", "start", "", &url])
+                                // rundll32 avoids cmd.exe splitting `&` in query strings or flashing a console.
+                                let _ = std::process::Command::new("rundll32")
+                                    .args(["url.dll,FileProtocolHandler", &url])
                                     .spawn();
                             }
                             #[cfg(not(target_os = "windows"))]
@@ -3142,7 +3213,9 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                         {
                             use std::io::Write;
                             use std::process::{Command, Stdio};
-                            if let Ok(mut child) = Command::new("powershell")
+                            let mut cmd = Command::new("powershell");
+                            hide_console(&mut cmd);
+                            if let Ok(mut child) = cmd
                                 .args(["-NoProfile", "-Command", "Set-Clipboard -Value ([Console]::In.ReadToEnd())"])
                                 .stdin(Stdio::piped())
                                 .stdout(Stdio::null())
@@ -3832,7 +3905,9 @@ async fn download_whisper_bundle(
             });
         })
         .await?;
-        let status = std::process::Command::new("powershell")
+        let mut ps = std::process::Command::new("powershell");
+        hide_console(&mut ps);
+        let status = ps
             .args([
                 "-NoProfile",
                 "-Command",
@@ -3887,7 +3962,9 @@ fn find_whisper_cli(models_dir: &std::path::Path) -> Option<(PathBuf, PathBuf)> 
         if p.components().count() > 1 {
             p.is_file()
         } else {
-            std::process::Command::new(p)
+            let mut probe = std::process::Command::new(p);
+            hide_console(&mut probe);
+            probe
                 .arg("--help")
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -4102,6 +4179,7 @@ fn run_whisper_worker(
     let _guard = TempGuard(delete_after.then(|| audio_path.clone()));
 
     let mut cmd = Command::new(&bin);
+    hide_console(&mut cmd);
     if let Some(parent) = bin.parent().filter(|p| !p.as_os_str().is_empty()) {
         cmd.current_dir(parent);
     }
@@ -4339,6 +4417,48 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Parses `roles.json` from `rustcloud-app/roles` (`{ "<soundcloud_user_id>": { "tier": "supporter" } }`).
+pub fn parse_roles_json(raw: &str) -> std::collections::HashMap<u64, String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return std::collections::HashMap::new();
+    };
+    let obj = val
+        .get("roles")
+        .and_then(|v| v.as_object())
+        .or_else(|| val.as_object());
+    let Some(obj) = obj else {
+        return std::collections::HashMap::new();
+    };
+    let mut out = std::collections::HashMap::new();
+    for (k, v) in obj {
+        let Ok(uid) = k.trim().parse::<u64>() else {
+            continue;
+        };
+        let tier = v
+            .get("tier")
+            .and_then(|t| t.as_str())
+            .or_else(|| v.as_str())
+            .map(str::trim)
+            .filter(|t| matches!(*t, "founder" | "supporter" | "contributor"));
+        if let Some(t) = tier {
+            out.insert(uid, t.to_owned());
+        }
+    }
+    out
+}
+
+/// Prevents Windows GUI builds (`windows_subsystem = "windows"`) from opening a console window
+/// when spawning CLI children (`whisper-cli`, `sherpa-onnx`, `powershell`, `tar`).
+fn hide_console(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 async fn check_github_update(api: &SoundCloudClient) -> Option<UpdateInfo> {
     let bytes = api.fetch_bytes(UPDATE_RELEASE_API).await.ok()?;
     let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -4437,8 +4557,9 @@ fn launch_update_swap(zip_path: &std::path::Path) -> Result<(), String> {
             exe.display(),
             exe.display()
         );
-        std::process::Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        let mut ps = std::process::Command::new("powershell");
+        hide_console(&mut ps);
+        ps.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
             .spawn()
             .map_err(|e| format!("spawn updater: {e}"))?;
         Ok(())
@@ -4509,6 +4630,7 @@ fn separate_vocals_if_possible(
     let out_vocals = std::env::temp_dir().join(format!("rustcloud-vocals-{track_id}.wav"));
     let out_acc = std::env::temp_dir().join(format!("rustcloud-acc-{track_id}.wav"));
     let mut cmd = std::process::Command::new(bin);
+    hide_console(&mut cmd);
     if let Some(parent) = bin.parent().filter(|p| !p.as_os_str().is_empty()) {
         cmd.current_dir(parent);
     }
@@ -4593,7 +4715,9 @@ async fn download_gigaam_bundle(
         .await?;
         let sherpa_dir = models_dir.join("sherpa");
         std::fs::create_dir_all(&sherpa_dir).map_err(|e| format!("mkdir sherpa: {e}"))?;
-        let status = std::process::Command::new("tar")
+        let mut tar = std::process::Command::new("tar");
+        hide_console(&mut tar);
+        let status = tar
             .args([
                 "-xf",
                 &archive_path.to_string_lossy(),
@@ -4936,6 +5060,7 @@ fn run_gigaam_worker(
 
     // Load gigaam_v3_e2e_ctc_int8.onnx ONCE and decode every chunk in a single process.
     let mut cmd = Command::new(&bin);
+    hide_console(&mut cmd);
     if let Some(parent) = bin.parent().filter(|p| !p.as_os_str().is_empty()) {
         cmd.current_dir(parent);
     }
@@ -5210,5 +5335,23 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn parse_roles_json_filters_valid_tiers_and_ids() {
+        let raw = r#"{
+            "roles": {
+                "101": { "tier": "founder" },
+                "202": { "tier": "supporter" },
+                "303": { "tier": "contributor" },
+                "404": { "tier": "unknown" },
+                "not_a_number": { "tier": "supporter" }
+            }
+        }"#;
+        let map = parse_roles_json(raw);
+        assert_eq!(map.get(&101).map(String::as_str), Some("founder"));
+        assert_eq!(map.get(&202).map(String::as_str), Some("supporter"));
+        assert_eq!(map.get(&303).map(String::as_str), Some("contributor"));
+        assert_eq!(map.len(), 3);
     }
 }

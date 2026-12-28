@@ -850,13 +850,19 @@ fn sidebar(s: &State, p: Palette) -> El {
                                 .grow(1.0)
                                 .min_w(0.0)
                                 .gap(1.0)
-                                .child(
-                                    text(prof.username.clone())
-                                        .font(ty::CAPTION_MEDIUM)
-                                        .color(rgba(p.text_1))
-                                        .single_line()
-                                        .truncate_fade(),
-                                )
+                                .child({
+                                    let mut name_row = row().gap(5.0).center_y().min_w(0.0).child(
+                                        text(prof.username.clone())
+                                            .font(ty::CAPTION_MEDIUM)
+                                            .color(rgba(p.text_1))
+                                            .single_line()
+                                            .truncate_fade(),
+                                    );
+                                    if let Some(tier) = s.role_for(prof.id) {
+                                        name_row = name_row.child(role_badge(tier, p, 12.0));
+                                    }
+                                    name_row
+                                })
                                 .child(
                                     text(format!(
                                         "{} подп. · {} треков",
@@ -1889,13 +1895,19 @@ fn artist_content(s: &State, p: Palette) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(8.0)
-                .child(
-                    text(artist.username.clone())
-                        .font(ty::STAGE_TITLE)
-                        .color(rgba(p.text_1))
-                        .single_line()
-                        .truncate_fade(),
-                )
+                .child({
+                    let mut name_row = row().gap(8.0).center_y().min_w(0.0).child(
+                        text(artist.username.clone())
+                            .font(ty::STAGE_TITLE)
+                            .color(rgba(p.text_1))
+                            .single_line()
+                            .truncate_fade(),
+                    );
+                    if let Some(tier) = s.role_for(artist.id) {
+                        name_row = name_row.child(role_badge(tier, p, 18.0));
+                    }
+                    name_row
+                })
                 .child(
                     text(meta_parts.join("  ·  "))
                         .font(ty::MONO_DATA)
@@ -3748,6 +3760,35 @@ fn settings_shell(s: &State, p: Palette) -> El {
         )
         .child(
             row()
+                .key("set-support-cloudtips")
+                .role("button")
+                .label("Поддержать проект")
+                .focusable(true)
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .gap(9.0)
+                .center_y()
+                .radius(radius::MD)
+                .hover(rgba(p.bg_hover))
+                .on_press(|s: &mut State| {
+                    s.send_cmd(BackendCmd::OpenExternalUrl(
+                        "https://pay.cloudtips.ru/p/0f9e310f".to_owned(),
+                    ));
+                })
+                .child(
+                    icon(&icons::BADGE, 14.0)
+                        .color(hex(0xF59E0B))
+                        .a11y_hidden(),
+                )
+                .child(
+                    text("Поддержать")
+                        .font(ty::UI_MEDIUM)
+                        .color(rgba(p.text_2)),
+                ),
+        )
+        .child(
+            row()
                 .key("set-report-bug")
                 .role("button")
                 .label("Нашёл баг")
@@ -4057,22 +4098,36 @@ fn settings_section_body(s: &State, p: Palette) -> El {
                 ))
                 .child(settings_group(
                     p,
-                    "Кэш текстов",
-                    vec![settings_row(
-                        p,
-                        "Сохранённые LRC",
-                        "Удаляет локальный кэш и перезапрашивает текущий трек.",
-                        pill_btn(
+                    "Синхронизация и кэш",
+                    vec![
+                        settings_row(
                             p,
-                            "set-lyrics-clear",
-                            "Очистить",
-                            false,
-                            32.0,
-                            |s| {
-                                s.send_cmd(BackendCmd::ClearLyricsCache);
-                            },
+                            "База LRC rustcloud-app/lyrics",
+                            "Сначала искать точный track_id.lrc в публичном репозитории, затем на lrclib.net.",
+                            tactile_switch(
+                                p,
+                                "set-community-lrc",
+                                "Искать в базе LRC",
+                                s.community_lrc_sync,
+                                |s| s.community_lrc_sync = !s.community_lrc_sync,
+                            ),
                         ),
-                    )],
+                        settings_row(
+                            p,
+                            "Сохранённые LRC",
+                            "Удаляет локальный кэш и перезапрашивает текущий трек.",
+                            pill_btn(
+                                p,
+                                "set-lyrics-clear",
+                                "Очистить",
+                                false,
+                                32.0,
+                                |s| {
+                                    s.send_cmd(BackendCmd::ClearLyricsCache);
+                                },
+                            ),
+                        ),
+                    ],
                 ))
         }
         SettingsSection::Appearance => col().w_full().gap(20.0).child(settings_group(
@@ -4381,17 +4436,49 @@ fn settings_section_body(s: &State, p: Palette) -> El {
                     shortcut_row(p, "Закрыть окно или очередь", &["Esc"]),
                 ],
             )),
-        SettingsSection::Account => col().w_full().gap(20.0).child(settings_group(
-            p,
-            "Аккаунт SoundCloud",
-            if s.auth_user.is_some() {
-                vec![account_preview_row(s, p)]
-            } else {
-                vec![account_preview_row(s, p), oauth_settings_row(s, p)]
-            },
-        )),
+        SettingsSection::Account => col()
+            .w_full()
+            .gap(20.0)
+            .child(settings_group(
+                p,
+                "Аккаунт SoundCloud",
+                if s.auth_user.is_some() {
+                    vec![account_preview_row(s, p)]
+                } else {
+                    vec![account_preview_row(s, p), oauth_settings_row(s, p)]
+                },
+            ))
+            .child(settings_group(
+                p,
+                "Поддержка проекта",
+                vec![settings_row(
+                    p,
+                    "Бейдж донатера",
+                    "Выдаётся при донате от 500 ₽. Укажите свой SoundCloud ID в комментарии.",
+                    pill_btn(p, "set-account-cloudtips", "CloudTips", false, 32.0, |s| {
+                        s.send_cmd(BackendCmd::OpenExternalUrl(
+                            "https://pay.cloudtips.ru/p/0f9e310f".to_owned(),
+                        ));
+                    }),
+                )],
+            )),
         SettingsSection::Storage => storage_settings_panel(s, p),
     }
+}
+
+fn role_badge(tier: &str, p: Palette, size: f32) -> El {
+    let (color, label) = match tier {
+        "founder" => (rgba(p.accent), "Создатель"),
+        "contributor" => (hex(0x38BDF8), "Контрибьютор"),
+        _ => (hex(0xF59E0B), "Донатер"),
+    };
+    el().w(size)
+        .h(size)
+        .center()
+        .shrink()
+        .role("img")
+        .label(label)
+        .child(icon(&icons::BADGE, size).color(color).a11y_hidden())
 }
 
 fn eq_fader_bay(s: &State, p: Palette) -> El {
@@ -8008,6 +8095,14 @@ fn karaoke_overlay(s: &State, p: Palette) -> El {
                         false,
                         28.0,
                         |s| s.reset_lyrics_to_lrclib(),
+                    ))
+                    .child(pill_btn(
+                        p,
+                        "lyr-share-community",
+                        "В базу LRC",
+                        false,
+                        28.0,
+                        |s| s.share_current_lrc(),
                     ))
                     .child(
                         text(format!("{} стр.", doc.lines.len()))

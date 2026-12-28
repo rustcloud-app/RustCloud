@@ -157,6 +157,8 @@ impl MockServer {
                         let handler = Arc::clone(&handler);
                         let base = base_for_thread.clone();
                         thread::spawn(move || {
+                            // Winsock inherits non-blocking mode from the listener; switch back so read_timeout works.
+                            let _ = stream.set_nonblocking(false);
                             let _ = stream.set_nodelay(true);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));

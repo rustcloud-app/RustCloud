@@ -342,6 +342,12 @@ pub static COLLAPSE: Icon = Icon {
     body: r#"<path d="M13.5 6.5h-4v-4M9.5 6.5l4-4M2.5 9.5h4v4M6.5 9.5l-4 4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
+pub static BADGE: Icon = Icon {
+    name: "badge",
+    view: 16.0,
+    body: r##"<path d="M8 1.5l1.9 1.1 2.2-.1 1 1.9 1.9 1.1-.1 2.2 1.1 1.9-1.1 1.9.1 2.2-1.9 1.1-1 1.9-2.2-.1L8 14.5l-1.9-1.1-2.2.1-1-1.9-1.9-1.1.1-2.2L1 8l1.1-1.9-.1-2.2 1.9-1.1 1-1.9 2.2.1L8 1.5z" fill="currentColor"/><path d="M5.4 8.1l1.8 1.8 3.5-3.6" stroke="#121212" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"##,
+};
+
 // Minimal placeholder disc glyph for tracks and square mix cards before real cover art loads.
 pub static ART_COVER_DISC: Icon = Icon {
     name: "art-cover-disc",

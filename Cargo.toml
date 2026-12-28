@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -56,3 +56,10 @@ opt-level = 2
 lto = "thin"
 strip = true
 codegen-units = 1
+
+# Fast local release build for iteration (no LTO, parallel codegen, no strip).
+[profile.release-fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+strip = false

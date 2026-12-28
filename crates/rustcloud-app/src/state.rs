@@ -505,6 +505,10 @@ pub struct State {
     pub lyrics_run_menu_open: bool,
     pub lyrics_run_model: Option<u8>,
     pub lyrics_run_lang: Option<u8>,
+    /// Lookup exact `track_id.lrc` files in `rustcloud-app/lyrics` before falling back to lrclib.net.
+    pub community_lrc_sync: bool,
+    /// Supporter/founder/contributor roles loaded from `rustcloud-app/roles` (24h SQLite cache).
+    pub roles: std::collections::HashMap<u64, String>,
     /// Accumulated dynamic background phase so pausing freezes the exact visual frame.
     pub hero_bg_phase_secs: f32,
     pub palette_open: bool,
@@ -674,6 +678,8 @@ impl Default for State {
             lyrics_run_menu_open: false,
             lyrics_run_model: None,
             lyrics_run_lang: None,
+            community_lrc_sync: true,
+            roles: std::collections::HashMap::new(),
             hero_bg_phase_secs: 0.0,
             palette_open: false,
             auth_modal_open: false,
@@ -2105,6 +2111,9 @@ impl State {
                     }
                 }
             }
+            BackendEvent::RolesLoaded(map) => {
+                self.roles = map;
+            }
             BackendEvent::UpdateAvailable(info) => {
                 if let Some(upd) = info {
                     self.update_status_note = Some(format!("Доступна версия v{}", upd.version));
@@ -2167,6 +2176,7 @@ impl State {
                 artist,
                 title,
                 duration_sec,
+                community_sync: self.community_lrc_sync,
             });
         }
     }
@@ -2392,6 +2402,42 @@ impl State {
             title,
             duration_sec,
         });
+    }
+
+    /// Copies the current `.lrc` to clipboard and opens a prefilled submission issue in `rustcloud-app/lyrics`.
+    pub fn role_for(&self, user_id: u64) -> Option<&str> {
+        self.roles.get(&user_id).map(String::as_str)
+    }
+
+    pub fn share_current_lrc(&mut self) {
+        let (track_id, artist, title) = {
+            let tr = self.current_track();
+            (tr.id, tr.artist.clone(), tr.title.clone())
+        };
+        let LyricsStatus::Ready(doc) = &self.lyrics else {
+            return;
+        };
+        if doc.lines.is_empty() {
+            return;
+        }
+        let raw_lrc = if doc.synced {
+            rustcloud_core::format_lrc_lines(&doc.lines, true)
+        } else {
+            doc.raw_lrc.clone()
+        };
+        let mut encoded_title = String::new();
+        for b in format!("LRC: {artist} - {title} ({track_id})").bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                encoded_title.push(b as char);
+            } else {
+                encoded_title.push_str(&format!("%{b:02X}"));
+            }
+        }
+        let url = format!(
+            "https://github.com/rustcloud-app/lyrics/issues/new?template=submit_lrc.yml&title={encoded_title}&track_id={track_id}"
+        );
+        self.send_cmd(BackendCmd::CopyToClipboard(raw_lrc));
+        self.send_cmd(BackendCmd::OpenExternalUrl(url));
     }
 
     pub fn share_current_track(&mut self) {

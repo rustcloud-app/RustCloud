@@ -14,6 +14,8 @@
 *.sqlite-wal
 *.sqlite-shm
 *.db
+# Local machine-specific linker config (contains user sysroot path)
+/.cargo/config.toml
 *.part
 /cache/
 /offline/
