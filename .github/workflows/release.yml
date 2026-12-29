@@ -45,11 +45,33 @@ jobs:
           $hash = (Get-FileHash dist/rustcloud-win-x64.zip -Algorithm SHA256).Hash.ToLower()
           "$hash  rustcloud-win-x64.zip" | Out-File -Encoding ascii dist/SHA256SUMS.txt
 
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag || github.ref_name }}"
+          $lines = Get-Content -Path CHANGELOG.md -Encoding utf8
+          $start = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i].Trim() -eq "## $tag") { $start = $i + 1; break }
+          }
+          if ($start -lt 0) {
+            "Сравнение: [$tag](https://github.com/${{ github.repository }}/releases/tag/$tag)" |
+              Out-File -Encoding utf8NoBOM dist/RELEASE_NOTES.md
+          } else {
+            $body = @()
+            for ($i = $start; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match '^##\s+') { break }
+              $body += $lines[$i]
+            }
+            ($body -join "`n").Trim() | Out-File -Encoding utf8NoBOM dist/RELEASE_NOTES.md
+          }
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          body_path: dist/RELEASE_NOTES.md
           files: |
             dist/rustcloud-win-x64.zip
             dist/SHA256SUMS.txt

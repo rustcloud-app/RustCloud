@@ -3567,7 +3567,8 @@ fn track_content(s: &State, p: Palette) -> El {
                                 .font(ty::BODY)
                                 .color(rgba(p.text_2))
                                 .w_full()
-                                .min_w(0.0),
+                                .min_w(0.0)
+                                .wrap(),
                         ),
                 ),
         );
@@ -6958,6 +6959,20 @@ fn strip_inline_md(input: &str) -> String {
         out.push(chars[i]);
         i += 1;
     }
+    // Shorten bare GitHub compare URLs so unbroken links never clip inside narrow update modals.
+    if let Some(pos) = out.find("https://github.com/")
+        && let Some(cmp) = out[pos..].find("/compare/")
+    {
+        let start = pos;
+        let range_start = pos + cmp + "/compare/".len();
+        let range_end = out[range_start..]
+            .find(char::is_whitespace)
+            .map_or(out.len(), |off| range_start + off);
+        let range = out[range_start..range_end].to_owned();
+        if !range.is_empty() {
+            out.replace_range(start..range_end, &range);
+        }
+    }
     out
 }
 
@@ -7023,7 +7038,8 @@ fn update_modal(s: &State, p: Palette) -> El {
                 .font(ty::CAPTION)
                 .color(rgba(p.text_2))
                 .w_full()
-                .min_w(0.0),
+                .min_w(0.0)
+                .wrap(),
         );
     } else {
         for block in parse_md_blocks(raw_body) {
@@ -7040,7 +7056,8 @@ fn update_modal(s: &State, p: Palette) -> El {
                             .font(ty::UI_MEDIUM)
                             .color(rgba(p.text_1))
                             .w_full()
-                            .min_w(0.0),
+                            .min_w(0.0)
+                            .wrap_anywhere(),
                     );
                 }
                 MdBlock::Quote(q) => {
@@ -7055,7 +7072,8 @@ fn update_modal(s: &State, p: Palette) -> El {
                                     .font(ty::CAPTION)
                                     .color(rgba(p.text_2))
                                     .grow(1.0)
-                                    .min_w(0.0),
+                                    .min_w(0.0)
+                                    .wrap_anywhere(),
                             ),
                     );
                 }
@@ -7080,7 +7098,8 @@ fn update_modal(s: &State, p: Palette) -> El {
                                     .font(ty::CAPTION)
                                     .color(rgba(p.text_2))
                                     .grow(1.0)
-                                    .min_w(0.0),
+                                    .min_w(0.0)
+                                    .wrap_anywhere(),
                             ),
                     );
                 }
@@ -7090,7 +7109,8 @@ fn update_modal(s: &State, p: Palette) -> El {
                             .font(ty::CAPTION)
                             .color(rgba(p.text_2))
                             .w_full()
-                            .min_w(0.0),
+                            .min_w(0.0)
+                            .wrap_anywhere(),
                     );
                 }
             }
@@ -7214,6 +7234,7 @@ fn update_modal(s: &State, p: Palette) -> El {
                         .justify_end()
                         .gap(8.0)
                         .child(pill_btn(p, "upd-later", "Позже", false, 32.0, |s| {
+                            s.update_minimized = true;
                             s.update_modal_open = false;
                         }))
                         .child(if s.update_ready_path.is_some() {
@@ -8681,5 +8702,14 @@ mod tests {
         );
         assert_eq!(blocks[4], MdBlock::Rule);
         assert_eq!(blocks[5], MdBlock::Quote("Важно".to_owned()));
+        let cmp = parse_md_blocks(
+            "**Full Changelog**: https://github.com/rustcloud-app/RustCloud/compare/v0.1.2...v0.1.3",
+        );
+        assert_eq!(
+            cmp,
+            vec![MdBlock::Paragraph(
+                "Full Changelog: v0.1.2...v0.1.3".to_owned()
+            )]
+        );
     }
 }

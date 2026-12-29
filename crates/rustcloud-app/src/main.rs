@@ -435,6 +435,17 @@ fn main() {
         });
     }
     let headless = is_headless_arg();
+    let _single_instance = if !headless {
+        match rustcloud_platform::SingleInstanceGuard::acquire(
+            "Local\\RustCloudSingleInstance",
+            "RustCloud",
+        ) {
+            Some(guard) => Some(guard),
+            None => return,
+        }
+    } else {
+        None
+    };
     let spec = AppSpec::<State> {
         min_size: Some((1160.0, 700.0)),
         fonts: style::FONTS,

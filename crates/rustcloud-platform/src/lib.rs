@@ -60,6 +60,62 @@ impl MediaBridge {
     }
 }
 
+/// Cross-process single-instance lock backed by a named Windows mutex.
+/// Holding the guard keeps the lock; dropping it releases the handle.
+pub struct SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+impl SingleInstanceGuard {
+    /// Attempts to become the sole running instance for `mutex_name`.
+    /// Returns `None` if another instance already holds the mutex (and tries to focus `window_title`).
+    pub fn acquire(mutex_name: &str, window_title: &str) -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+            use windows::Win32::System::Threading::CreateMutexW;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+            };
+            use windows::core::HSTRING;
+
+            let name = HSTRING::from(mutex_name);
+            let handle = unsafe { CreateMutexW(None, false, &name) }.ok()?;
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                    if !window_title.is_empty() {
+                        let title = HSTRING::from(window_title);
+                        if let Ok(hwnd) = FindWindowW(None, &title)
+                            && !hwnd.0.is_null()
+                        {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                    }
+                }
+                return None;
+            }
+            Some(Self { handle })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (mutex_name, window_title);
+            Some(Self {})
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,5 +140,18 @@ mod tests {
         bridge.set_hotkeys_enabled(false);
         bridge.set_hotkeys_enabled(true);
         drop(bridge);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn single_instance_guard_blocks_second_acquire_until_dropped() {
+        let name = format!("Local\\RustCloudTestMutex_{}", std::process::id());
+        let first = SingleInstanceGuard::acquire(&name, "");
+        assert!(first.is_some());
+        let second = SingleInstanceGuard::acquire(&name, "");
+        assert!(second.is_none());
+        drop(first);
+        let third = SingleInstanceGuard::acquire(&name, "");
+        assert!(third.is_some());
     }
 }
