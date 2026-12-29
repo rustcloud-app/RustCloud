@@ -387,6 +387,8 @@ pub enum BackendCmd {
     InstallUpdate(PathBuf),
     SaveLyrics {
         track_id: u64,
+        artist: String,
+        title: String,
         doc: LyricsDoc,
     },
     ClearLyricsCache,
@@ -970,9 +972,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
             loop {
                 // Persist newly fetched/transcribed lyrics in SQLite without blocking async workers.
                 while let Ok((tid, doc)) = lyrics_save_rx.try_recv() {
-                    if let Some(ref d) = db {
-                        let _ = d.put_lyrics(TrackId(tid), &doc.source, doc.synced, &doc.raw_lrc);
-                    }
+                    persist_lyrics_doc(db.as_ref(), &dir, tid, &doc, None);
                 }
                 while let Ok(raw_roles) = roles_save_rx.try_recv() {
                     if let Some(ref d) = db {
@@ -2329,6 +2329,18 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                 continue;
                             }
                         }
+                        let local_lrc = dir.join("lyrics").join(lrc_filename(&artist, &title));
+                        if let Ok(raw) = std::fs::read_to_string(&local_lrc) {
+                            let doc = parse_lrc(&raw, "user", dur_ms);
+                            if !doc.lines.is_empty() {
+                                persist_lyrics_doc(db.as_ref(), &dir, track_id, &doc, None);
+                                emit(BackendEvent::LyricsUpdated {
+                                    track_id,
+                                    status: LyricsStatus::Ready(doc),
+                                });
+                                continue;
+                            }
+                        }
                         emit(BackendEvent::LyricsUpdated {
                             track_id,
                             status: LyricsStatus::Loading,
@@ -2435,8 +2447,19 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                             }
                         });
                     }
-                    BackendCmd::SaveLyrics { track_id, doc } => {
-                        let _ = lyrics_save_tx.send((track_id, doc));
+                    BackendCmd::SaveLyrics {
+                        track_id,
+                        artist,
+                        title,
+                        doc,
+                    } => {
+                        persist_lyrics_doc(
+                            db.as_ref(),
+                            &dir,
+                            track_id,
+                            &doc,
+                            Some((&artist, &title)),
+                        );
                     }
                     BackendCmd::ClearLyricsCache => {
                         if let Some(ref d) = db {
@@ -2505,16 +2528,30 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                         raw_lrc,
                     } => {
                         let out_dir = dir.join("lyrics");
-                        if std::fs::create_dir_all(&out_dir).is_ok() {
-                            let path = out_dir.join(lrc_filename(&artist, &title));
-                            if std::fs::write(&path, raw_lrc.as_bytes()).is_ok() {
-                                logger::log_info(
+                        let file_name = lrc_filename(&artist, &title);
+                        std::thread::spawn(move || {
+                            let _ = std::fs::create_dir_all(&out_dir);
+                            let Some(path) = pick_lrc_dialog(true, &out_dir, Some(&file_name))
+                            else {
+                                return;
+                            };
+                            let tmp = path.with_extension("lrc.tmp");
+                            let res = std::fs::write(&tmp, raw_lrc.as_bytes())
+                                .and_then(|()| std::fs::rename(&tmp, &path));
+                            match res {
+                                Ok(()) => logger::log_info(
                                     "lyrics",
                                     &format!("exported lyrics to {}", path.display()),
-                                );
-                                emit(BackendEvent::Status(LiveStatus::Live));
+                                ),
+                                Err(err) => {
+                                    let _ = std::fs::remove_file(&tmp);
+                                    logger::log_error(
+                                        "lyrics",
+                                        &format!("export failed for {}: {err}", path.display()),
+                                    );
+                                }
                             }
-                        }
+                        });
                     }
                     BackendCmd::ImportLyrics {
                         track_id,
@@ -2522,26 +2559,58 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                         title,
                         duration_sec,
                     } => {
-                        let path = dir.join("lyrics").join(lrc_filename(&artist, &title));
-                        if let Ok(raw) = std::fs::read_to_string(&path) {
-                            let doc = parse_lrc(&raw, "user", duration_sec.saturating_mul(1000));
-                            if !doc.lines.is_empty() {
-                                let _ = lyrics_save_tx.send((track_id, doc.clone()));
-                                emit(BackendEvent::LyricsUpdated {
-                                    track_id,
-                                    status: LyricsStatus::Ready(doc),
-                                });
-                                logger::log_info(
+                        let lyrics_root = dir.clone();
+                        let save_tx = lyrics_save_tx.clone();
+                        let emit_clone = emit.clone();
+                        std::thread::spawn(move || {
+                            let init_dir = lyrics_root.join("lyrics");
+                            let _ = std::fs::create_dir_all(&init_dir);
+                            let Some(path) = pick_lrc_dialog(false, &init_dir, None) else {
+                                return;
+                            };
+                            match std::fs::read_to_string(&path) {
+                                Ok(raw) => {
+                                    let doc = parse_lrc(
+                                        &raw,
+                                        "user",
+                                        duration_sec.saturating_mul(1000),
+                                    );
+                                    if doc.lines.is_empty() {
+                                        logger::log_error(
+                                            "lyrics",
+                                            &format!("imported file is empty: {}", path.display()),
+                                        );
+                                        return;
+                                    }
+                                    let formatted = if doc.synced {
+                                        rustcloud_core::format_lrc_lines(&doc.lines, true)
+                                    } else {
+                                        doc.raw_lrc.clone()
+                                    };
+                                    if let Err(err) =
+                                        write_lrc_file(&lyrics_root, &artist, &title, &formatted)
+                                    {
+                                        logger::log_error(
+                                            "lyrics",
+                                            &format!("import disk copy failed: {err}"),
+                                        );
+                                    }
+                                    let _ = save_tx.send((track_id, doc.clone()));
+                                    emit_clone(BackendEvent::LyricsUpdated {
+                                        track_id,
+                                        status: LyricsStatus::Ready(doc),
+                                    });
+                                    logger::log_info(
+                                        "lyrics",
+                                        &format!("imported lyrics from {}", path.display()),
+                                    );
+                                }
+                                Err(err) => logger::log_error(
                                     "lyrics",
-                                    &format!("imported lyrics from {}", path.display()),
-                                );
+                                    &format!("import read failed for {}: {err}", path.display()),
+                                ),
                             }
-                        } else {
-                            logger::log_error(
-                                "lyrics",
-                                &format!("import file not found: {}", path.display()),
-                            );
-                        }
+                        });
                     }
                     BackendCmd::SetRepost { track_id, reposted } => {
                         if let Some(ref d) = db {
@@ -3260,6 +3329,9 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                     }
                 }
             }
+            while let Ok((tid, doc)) = lyrics_save_rx.try_recv() {
+                persist_lyrics_doc(db.as_ref(), &dir, tid, &doc, None);
+            }
         })
         .expect("spawn backend worker thread");
 
@@ -3783,6 +3855,105 @@ fn lrc_filename(artist: &str, title: &str) -> String {
             .to_owned()
     };
     format!("{} - {}.lrc", safe(artist), safe(title))
+}
+
+fn pick_lrc_dialog(
+    save: bool,
+    init_dir: &std::path::Path,
+    default_name: Option<&str>,
+) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let script = if save {
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+             $f = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; Size = New-Object System.Drawing.Size(0,0); StartPosition = 'CenterScreen' }; \
+             $d = New-Object System.Windows.Forms.SaveFileDialog; \
+             $d.Filter = 'LRC files (*.lrc)|*.lrc|Text files (*.txt)|*.txt|All files (*.*)|*.*'; \
+             $d.DefaultExt = 'lrc'; \
+             $d.AddExtension = $true; \
+             $d.InitialDirectory = $env:RC_INIT_DIR; \
+             $d.FileName = $env:RC_FILE_NAME; \
+             if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }; \
+             $f.Dispose()"
+        } else {
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+             $f = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; Size = New-Object System.Drawing.Size(0,0); StartPosition = 'CenterScreen' }; \
+             $d = New-Object System.Windows.Forms.OpenFileDialog; \
+             $d.Filter = 'LRC files (*.lrc)|*.lrc|Text files (*.txt)|*.txt|All files (*.*)|*.*'; \
+             $d.InitialDirectory = $env:RC_INIT_DIR; \
+             if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }; \
+             $f.Dispose()"
+        };
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-STA", "-Command", script])
+            .env("RC_INIT_DIR", init_dir);
+        if let Some(name) = default_name {
+            cmd.env("RC_FILE_NAME", name);
+        }
+        hide_console(&mut cmd);
+        let out = cmd.output().ok()?;
+        let selected = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if selected.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(selected))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (save, init_dir, default_name);
+        None
+    }
+}
+
+fn write_lrc_file(
+    dir: &std::path::Path,
+    artist: &str,
+    title: &str,
+    raw_lrc: &str,
+) -> std::io::Result<PathBuf> {
+    let out_dir = dir.join("lyrics");
+    std::fs::create_dir_all(&out_dir)?;
+    let path = out_dir.join(lrc_filename(artist, title));
+    let tmp = path.with_extension("lrc.tmp");
+    std::fs::write(&tmp, raw_lrc.as_bytes())?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+fn persist_lyrics_doc(
+    db: Option<&Database>,
+    dir: &std::path::Path,
+    track_id: u64,
+    doc: &LyricsDoc,
+    disk_lrc: Option<(&str, &str)>,
+) {
+    let raw = if doc.synced {
+        rustcloud_core::format_lrc_lines(&doc.lines, true)
+    } else {
+        doc.raw_lrc.clone()
+    };
+    if let Some(d) = db
+        && let Err(err) = d.put_lyrics(TrackId(track_id), &doc.source, doc.synced, &raw)
+    {
+        logger::log_error(
+            "lyrics",
+            &format!("sqlite save failed for {track_id}: {err}"),
+        );
+    }
+    if let Some((artist, title)) = disk_lrc {
+        match write_lrc_file(dir, artist, title, &raw) {
+            Ok(path) => logger::log_info(
+                "lyrics",
+                &format!("auto-saved lyrics for {track_id} to {}", path.display()),
+            ),
+            Err(err) => {
+                logger::log_error("lyrics", &format!("disk save failed for {track_id}: {err}"))
+            }
+        }
+    }
 }
 
 fn load_offline_list(db: Option<&Database>) -> Vec<(u64, String, String, u64)> {
@@ -5353,5 +5524,27 @@ mod tests {
         assert_eq!(map.get(&202).map(String::as_str), Some("supporter"));
         assert_eq!(map.get(&303).map(String::as_str), Some("contributor"));
         assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn write_lrc_file_sanitizes_name_and_persists_content() {
+        let base = std::env::temp_dir().join(format!(
+            "rustcloud-lrc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = write_lrc_file(&base, "A/B:C", "Track?*1", "[00:01.00] hello\n").unwrap();
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("A_B_C - Track__1.lrc")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[00:01.00] hello\n"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -436,6 +436,7 @@ pub struct State {
     pub boot_release_secs: Option<f64>,
     pub boot_echo_secs: f32,
     pub boot_progress: f32,
+    pub boot_size: (f32, f32),
     pub output_devices: Vec<String>,
     pub output_device: Option<String>,
     pub active_track: usize,
@@ -613,6 +614,7 @@ impl Default for State {
             boot_release_secs: None,
             boot_echo_secs: 0.0,
             boot_progress: 1.0,
+            boot_size: (1440.0, 866.0),
             output_devices: Vec::new(),
             output_device: None,
             active_track: 0,
@@ -2326,8 +2328,20 @@ impl State {
         self.start_edit_lyric_line(0);
     }
 
+    fn send_save_lyrics(&mut self, doc: rustcloud_core::LyricsDoc) {
+        if self.cmd_tx.is_some() {
+            let tr = self.current_track();
+            let (track_id, artist, title) = (tr.id, tr.artist.clone(), tr.title.clone());
+            self.send_cmd(BackendCmd::SaveLyrics {
+                track_id,
+                artist,
+                title,
+                doc,
+            });
+        }
+    }
+
     fn persist_current_lyrics(&mut self) {
-        let track_id = self.current_track().id;
         let doc = if let LyricsStatus::Ready(doc) = &mut self.lyrics {
             doc.source = "user".to_owned();
             doc.raw_lrc = rustcloud_core::format_lrc_lines(&doc.lines, doc.synced);
@@ -2337,9 +2351,7 @@ impl State {
         };
         if let Some(doc) = doc {
             self.tick_lyrics();
-            if self.cmd_tx.is_some() {
-                self.send_cmd(BackendCmd::SaveLyrics { track_id, doc });
-            }
+            self.send_save_lyrics(doc);
         }
     }
 
@@ -2379,8 +2391,9 @@ impl State {
 
     pub fn cancel_lyrics_editing(&mut self) {
         if let Some(snap) = self.lyrics_edit_snapshot.take() {
-            self.lyrics = LyricsStatus::Ready(snap);
-            self.persist_current_lyrics();
+            self.lyrics = LyricsStatus::Ready(snap.clone());
+            self.tick_lyrics();
+            self.send_save_lyrics(snap);
         }
         self.lyrics_undo_stack.clear();
         self.lyrics_redo_stack.clear();
@@ -2559,27 +2572,51 @@ impl State {
     }
 
     pub fn toggle_lyrics_editing(&mut self) {
-        self.lyrics_editing = !self.lyrics_editing;
         if self.lyrics_editing {
+            if self.lyrics_edit_idx.is_some() {
+                self.commit_edit_lyric_line();
+            }
+            self.lyrics_editing = false;
+            self.lyrics_edit_idx = None;
+            self.lyrics_edit_snapshot = None;
+        } else {
+            self.lyrics_editing = true;
             self.lyrics_edit_snapshot = match &self.lyrics {
                 LyricsStatus::Ready(doc) => Some(doc.clone()),
                 _ => None,
             };
             self.lyrics_undo_stack.clear();
             self.lyrics_redo_stack.clear();
-        } else {
-            self.lyrics_edit_idx = None;
-            self.lyrics_edit_snapshot = None;
         }
     }
 
     pub fn start_edit_lyric_line(&mut self, idx: usize) {
-        if let LyricsStatus::Ready(doc) = &self.lyrics
-            && let Some(line) = doc.lines.get(idx)
+        let target_key = match &self.lyrics {
+            LyricsStatus::Ready(doc) => doc
+                .lines
+                .get(idx)
+                .map(|line| (line.start_ms, line.text.clone())),
+            _ => None,
+        };
+        if let Some(old_idx) = self.lyrics_edit_idx
+            && old_idx != idx
         {
-            self.lyrics_edit_input.text = line.text.clone();
-            self.lyrics_edit_time_input.text = rustcloud_core::format_lrc_timestamp(line.start_ms);
-            self.lyrics_edit_idx = Some(idx);
+            self.commit_edit_lyric_line();
+        }
+        if let LyricsStatus::Ready(doc) = &self.lyrics {
+            let resolved = target_key
+                .and_then(|(ms, txt)| {
+                    doc.lines
+                        .iter()
+                        .position(|l| l.start_ms == ms && l.text == txt)
+                })
+                .unwrap_or(idx);
+            if let Some(line) = doc.lines.get(resolved) {
+                self.lyrics_edit_input.text = line.text.clone();
+                self.lyrics_edit_time_input.text =
+                    rustcloud_core::format_lrc_timestamp(line.start_ms);
+                self.lyrics_edit_idx = Some(resolved);
+            }
         }
     }
 
@@ -2601,8 +2638,11 @@ impl State {
     }
 
     pub fn auto_time_current_lyrics(&mut self) {
-        let tr = self.current_track();
-        let (track_id, dur_ms) = (tr.id, tr.duration_sec.max(1).saturating_mul(1000));
+        let dur_ms = self
+            .current_track()
+            .duration_sec
+            .max(1)
+            .saturating_mul(1000);
         if self.whisper_installed {
             self.start_transcribe();
             return;
@@ -2616,16 +2656,17 @@ impl State {
         if let Some(doc) = updated {
             self.lyrics = LyricsStatus::Ready(doc.clone());
             self.tick_lyrics();
-            if self.cmd_tx.is_some() {
-                self.send_cmd(BackendCmd::SaveLyrics { track_id, doc });
-            }
+            self.send_save_lyrics(doc);
         }
     }
 
     pub fn stamp_lyric_line_now(&mut self, idx: usize) {
         self.push_lyrics_undo();
-        let tr = self.current_track();
-        let (track_id, dur_ms) = (tr.id, tr.duration_sec.max(1).saturating_mul(1000));
+        let dur_ms = self
+            .current_track()
+            .duration_sec
+            .max(1)
+            .saturating_mul(1000);
         let now_ms = (self.progress.clamp(0.0, 1.0) * dur_ms as f32).round() as u32;
         let updated = if let LyricsStatus::Ready(doc) = &mut self.lyrics
             && idx < doc.lines.len()
@@ -2658,9 +2699,7 @@ impl State {
         };
         if let Some(doc) = updated {
             self.tick_lyrics();
-            if self.cmd_tx.is_some() {
-                self.send_cmd(BackendCmd::SaveLyrics { track_id, doc });
-            }
+            self.send_save_lyrics(doc);
         }
     }
 
@@ -2679,7 +2718,6 @@ impl State {
             .duration_sec
             .max(1)
             .saturating_mul(1000);
-        let track_id = self.current_track().id;
         let updated = if let LyricsStatus::Ready(doc) = &mut self.lyrics
             && let Some(line) = doc.lines.get_mut(idx)
         {
@@ -2703,9 +2741,7 @@ impl State {
         };
         if let Some(doc) = updated {
             self.tick_lyrics();
-            if self.cmd_tx.is_some() {
-                self.send_cmd(BackendCmd::SaveLyrics { track_id, doc });
-            }
+            self.send_save_lyrics(doc);
         }
     }
 
@@ -3919,6 +3955,44 @@ mod tests {
             assert_eq!(doc.lines[0].text, "оригинал");
             assert_eq!(doc.lines[0].start_ms, 5_000);
         }
+    }
+
+    #[test]
+    fn finishing_lrc_edit_commits_open_line_and_emits_disk_save() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = State {
+            cmd_tx: Some(tx),
+            ..Default::default()
+        };
+        s.tracks[s.active_track].duration_sec = 60;
+        s.queue[s.active_queue_idx].duration_sec = 60;
+        let expected_artist = s.current_track().artist.clone();
+        let expected_title = s.current_track().title.clone();
+        s.lyrics = LyricsStatus::Ready(rustcloud_core::parse_lrc(
+            "[00:05.00] старый текст",
+            "lrclib",
+            60_000,
+        ));
+        s.toggle_lyrics_editing();
+        s.start_edit_lyric_line(0);
+        s.lyrics_edit_input.text = "сохранено автоматически".to_owned();
+        s.toggle_lyrics_editing();
+        assert!(!s.lyrics_editing);
+        assert!(s.lyrics_edit_idx.is_none());
+        let mut saved = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let BackendCmd::SaveLyrics {
+                artist, title, doc, ..
+            } = cmd
+            {
+                assert_eq!(artist, expected_artist);
+                assert_eq!(title, expected_title);
+                assert_eq!(doc.source, "user");
+                assert!(doc.raw_lrc.contains("сохранено автоматически"));
+                saved = true;
+            }
+        }
+        assert!(saved);
     }
 
     #[test]

@@ -153,8 +153,8 @@ fn boot_overlay(s: &State, p: Palette) -> El {
         let c = u.clamp(0.0, 1.0);
         c * c * (3.0 - 2.0 * c)
     };
-    // Initial shell area below the 34px top bar is 1440×866; sidebar 38px emblem center is (39, 27).
-    let (cx, cy) = (720.0_f32, 433.0_f32);
+    // Track live overlay dimensions via `on_layout` so the logo stays centered on resize/maximize.
+    let (cx, cy) = (s.boot_size.0 * 0.5, s.boot_size.1 * 0.5);
     let (tx, ty_pos) = (39.0_f32, 27.0_f32);
 
     // 1. Background #080808 stays solid during intro/hold, then dissolves evenly during glide.
@@ -199,6 +199,14 @@ fn boot_overlay(s: &State, p: Palette) -> El {
         .w_full()
         .h_full()
         .fill(rgba(p.bg_shell.with_alpha(bg_a)))
+        .on_layout(|s: &mut State, r: [f32; 4]| {
+            if r[2] > 1.0
+                && r[3] > 1.0
+                && ((s.boot_size.0 - r[2]).abs() > 0.5 || (s.boot_size.1 - r[3]).abs() > 0.5)
+            {
+                s.boot_size = (r[2], r[3]);
+            }
+        })
         .a11y_hidden();
 
     if r1_a > 0 {
@@ -3068,6 +3076,7 @@ fn track_content(s: &State, p: Palette) -> El {
     // D3 full-width hero card with selectable ambient background layers clipped inside rounded bounds.
     let mut stage = row()
         .w_full()
+        .min_w(0.0)
         .padding(24.0)
         .gap(22.0)
         .center_y()
@@ -3085,13 +3094,11 @@ fn track_content(s: &State, p: Palette) -> El {
     for layer in hero_bg_layers(s, p, tr.art_hex, pulse, false) {
         stage = stage.child(layer);
     }
+    let meta_col = col().min_w(0.0).gap(10.0).w(340.0);
     let stage = stage
         .child(glow_stage)
         .child(
-            col()
-                .w(388.0)
-                .min_w(0.0)
-                .gap(10.0)
+            meta_col
                 .child(
                     row()
                         .gap(8.0)
@@ -3520,27 +3527,34 @@ fn track_content(s: &State, p: Palette) -> El {
             row()
                 .key(format!("cmt-{i}"))
                 .w_full()
+                .min_w(0.0)
                 .padding(14.0)
                 .gap(12.0)
                 .center_y()
                 .radius(radius::LG)
                 .fill(rgba(p.bg_elevated))
                 .border(0.5, rgba(p.line_subtle))
+                .clip_rounded(radius::LG)
                 .hover(rgba(p.bg_hover))
                 .on_press(move |s: &mut State| s.seek_to(ratio))
                 .child(avatar)
                 .child(
                     col()
                         .grow(1.0)
+                        .min_w(0.0)
                         .gap(2.0)
                         .child(
                             row()
+                                .w_full()
+                                .min_w(0.0)
                                 .gap(8.0)
                                 .center_y()
                                 .child(
                                     text(c.author.clone())
                                         .font(ty::UI_MEDIUM)
-                                        .color(rgba(p.text_1)),
+                                        .color(rgba(p.text_1))
+                                        .single_line()
+                                        .truncate_fade(),
                                 )
                                 .child(
                                     text(format_duration(c.timestamp_sec))
@@ -3548,7 +3562,13 @@ fn track_content(s: &State, p: Palette) -> El {
                                         .color(rgba(p.accent)),
                                 ),
                         )
-                        .child(text(c.body.clone()).font(ty::BODY).color(rgba(p.text_2))),
+                        .child(
+                            text(c.body.clone())
+                                .font(ty::BODY)
+                                .color(rgba(p.text_2))
+                                .w_full()
+                                .min_w(0.0),
+                        ),
                 ),
         );
     }
@@ -3884,100 +3904,194 @@ fn settings_section_body(s: &State, p: Palette) -> El {
 
     match s.settings_section {
         SettingsSection::Lyrics => {
-            let whisper_status_txt = if s.whisper_downloading {
-                format!(
-                    "{}% · {}",
-                    (s.whisper_dl_progress.clamp(0.0, 1.0) * 100.0).round() as u32,
-                    s.whisper_status_note.as_deref().unwrap_or("Загрузка...")
-                )
-            } else if s.whisper_installed {
-                s.whisper_status_note
-                    .clone()
-                    .unwrap_or_else(|| "Установлено".to_owned())
-            } else if let Some(ref note) = s.whisper_status_note {
-                note.clone()
-            } else {
-                "Не установлено".to_owned()
-            };
-            let giga_status_txt = if s.gigaam_downloading {
-                format!(
-                    "{}% · {}",
-                    (s.gigaam_dl_progress.clamp(0.0, 1.0) * 100.0).round() as u32,
-                    s.gigaam_status_note.as_deref().unwrap_or("Загрузка...")
-                )
-            } else if s.gigaam_installed {
-                s.gigaam_status_note
-                    .clone()
-                    .unwrap_or_else(|| "Установлено".to_owned())
-            } else if let Some(ref note) = s.gigaam_status_note {
-                note.clone()
-            } else {
-                "Не установлено · ~320 МБ INT8 + ~24 МБ sherpa-onnx".to_owned()
-            };
+            fn model_badge(p: Palette, installed: bool, downloading: bool, pct: u32) -> El {
+                let (label, fg, bg, border) = if downloading {
+                    (
+                        format!("Загрузка {pct}%"),
+                        p.accent,
+                        p.accent_soft,
+                        p.accent.with_alpha(90),
+                    )
+                } else if installed {
+                    (
+                        "Готова".to_owned(),
+                        p.status_ok,
+                        p.status_ok.with_alpha(30),
+                        p.status_ok.with_alpha(86),
+                    )
+                } else {
+                    (
+                        "Не скачана".to_owned(),
+                        p.text_3,
+                        p.bg_canvas,
+                        p.line_subtle,
+                    )
+                };
+                el().px(9.0)
+                    .py(3.0)
+                    .radius(radius::SM)
+                    .fill(rgba(bg))
+                    .border(0.5, rgba(border))
+                    .child(text(label).font(ty::CAPTION_MEDIUM).color(rgba(fg)))
+            }
+
+            fn model_action(
+                p: Palette,
+                key: &'static str,
+                installed: bool,
+                downloading: bool,
+                progress: f32,
+                on_press: impl Fn(&mut State) + 'static,
+            ) -> El {
+                if downloading {
+                    el().w(140.0)
+                        .h(6.0)
+                        .radius(3.0)
+                        .fill(rgba(p.bg_active))
+                        .child(
+                            el().w((140.0 * progress.clamp(0.0, 1.0)).max(6.0))
+                                .h(6.0)
+                                .radius(3.0)
+                                .fill(rgba(p.accent)),
+                        )
+                } else {
+                    pill_btn(
+                        p,
+                        key,
+                        if installed {
+                            "Обновить"
+                        } else {
+                            "Установить"
+                        },
+                        !installed,
+                        32.0,
+                        on_press,
+                    )
+                }
+            }
+
+            let whisper_pct = (s.whisper_dl_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+            let giga_pct = (s.gigaam_dl_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+            let uvr_pct = (s.vocal_sep_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+
+            let whisper_desc = s
+                .whisper_status_note
+                .clone()
+                .filter(|_| !s.whisper_installed || s.whisper_downloading)
+                .unwrap_or_else(|| {
+                    "Подходит для любых языков. Base ~142 МБ, Small ~466 МБ, Turbo ~547 МБ."
+                        .to_owned()
+                });
+            let giga_desc = s
+                .gigaam_status_note
+                .clone()
+                .filter(|_| !s.gigaam_installed || s.gigaam_downloading)
+                .unwrap_or_else(|| {
+                    "Точнее распознаёт русский рэп и быструю речь (~344 МБ).".to_owned()
+                });
+            let uvr_desc = s
+                .vocal_sep_note
+                .clone()
+                .filter(|_| !s.vocal_sep_installed || s.vocal_sep_downloading)
+                .unwrap_or_else(|| {
+                    "Отделяет голос от бита перед распознаванием (~66 МБ).".to_owned()
+                });
+
+            let mut default_rows = vec![settings_row(
+                p,
+                "Чем распознавать треки",
+                if s.asr_engine_gigaam {
+                    "Выбран GigaAM: лучше для русского языка."
+                } else {
+                    "Выбран Whisper: работает с русским, английским и другими языками."
+                },
+                segmented(
+                    p,
+                    "set-asr-engine",
+                    &["Whisper", "GigaAM"],
+                    usize::from(s.asr_engine_gigaam),
+                    82.0,
+                    |s, i| s.asr_engine_gigaam = i == 1,
+                ),
+            )];
+            if !s.asr_engine_gigaam {
+                default_rows.push(settings_row(
+                    p,
+                    "Язык распознавания",
+                    "Auto определяет язык сам; RU или EN ускоряют и улучшают точность.",
+                    segmented(
+                        p,
+                        "set-whisper-lang",
+                        &["Auto", "RU", "EN"],
+                        s.whisper_lang as usize,
+                        56.0,
+                        |s, i| s.whisper_lang = i.min(2) as u8,
+                    ),
+                ));
+                default_rows.push(settings_row(
+                    p,
+                    "Размер модели Whisper",
+                    "Base быстрее, Small и Turbo точнее на сложном звуке.",
+                    segmented(
+                        p,
+                        "set-whisper-model",
+                        &["Base", "Small", "Turbo"],
+                        s.whisper_model.min(2) as usize,
+                        68.0,
+                        |s, i| s.whisper_model = i.min(2) as u8,
+                    ),
+                ));
+            }
+
             col()
                 .w_full()
                 .gap(20.0)
+                .child(settings_group(p, "Распознавание речи", default_rows))
                 .child(settings_group(
                     p,
-                    "По умолчанию",
+                    "Модели на компьютере",
                     vec![
                         settings_row(
                             p,
-                            "Движок распознавания",
-                            "Используется кнопкой «Распознать», если не выбран другой.",
-                            segmented(
-                                p,
-                                "set-asr-engine",
-                                &["Whisper", "GigaAM"],
-                                usize::from(s.asr_engine_gigaam),
-                                78.0,
-                                |s, i| s.asr_engine_gigaam = i == 1,
-                            ),
+                            "GigaAM v3 (русский)",
+                            &giga_desc,
+                            row()
+                                .gap(10.0)
+                                .center_y()
+                                .child(model_badge(
+                                    p,
+                                    s.gigaam_installed,
+                                    s.gigaam_downloading,
+                                    giga_pct,
+                                ))
+                                .child(model_action(
+                                    p,
+                                    "set-gigaam-dl",
+                                    s.gigaam_installed,
+                                    s.gigaam_downloading,
+                                    s.gigaam_dl_progress,
+                                    |s| s.send_cmd(BackendCmd::DownloadGigaAm),
+                                )),
                         ),
                         settings_row(
                             p,
-                            "Язык (Whisper)",
-                            "GigaAM работает только с русским языком.",
-                            segmented(
-                                p,
-                                "set-whisper-lang",
-                                &["Auto", "RU", "EN"],
-                                s.whisper_lang as usize,
-                                56.0,
-                                |s, i| s.whisper_lang = i.min(2) as u8,
-                            ),
-                        ),
-                    ],
-                ))
-                .child(settings_group(
-                    p,
-                    "whisper.cpp",
-                    vec![
-                        settings_row(
-                            p,
-                            "Статус и установка",
-                            &whisper_status_txt,
-                            if s.whisper_downloading {
-                                el().w(140.0)
-                                    .h(6.0)
-                                    .radius(3.0)
-                                    .fill(rgba(p.bg_active))
-                                    .child(
-                                        el().w(
-                                            (140.0 * s.whisper_dl_progress.clamp(0.0, 1.0))
-                                                .max(6.0),
-                                        )
-                                        .h(6.0)
-                                        .radius(3.0)
-                                        .fill(rgba(p.accent)),
-                                    )
-                            } else {
-                                pill_btn(
+                            "whisper.cpp (все языки)",
+                            &whisper_desc,
+                            row()
+                                .gap(10.0)
+                                .center_y()
+                                .child(model_badge(
+                                    p,
+                                    s.whisper_installed,
+                                    s.whisper_downloading,
+                                    whisper_pct,
+                                ))
+                                .child(model_action(
                                     p,
                                     "set-whisper-dl",
-                                    "Скачать / обновить",
-                                    !s.whisper_installed,
-                                    32.0,
+                                    s.whisper_installed,
+                                    s.whisper_downloading,
+                                    s.whisper_dl_progress,
                                     |s| {
                                         let model = match s.whisper_model {
                                             1 => crate::backend::WhisperModel::Small,
@@ -3986,64 +4100,34 @@ fn settings_section_body(s: &State, p: Palette) -> El {
                                         };
                                         s.send_cmd(BackendCmd::DownloadWhisper(model));
                                     },
-                                )
-                            },
+                                )),
                         ),
                         settings_row(
                             p,
-                            "Модель",
-                            "Base (~142 МБ), Small (~466 МБ), Turbo (~547 МБ).",
-                            segmented(
-                                p,
-                                "set-whisper-model",
-                                &["Base", "Small", "Turbo"],
-                                s.whisper_model.min(2) as usize,
-                                68.0,
-                                |s, i| s.whisper_model = i.min(2) as u8,
-                            ),
+                            "Отделение вокала (UVR)",
+                            &uvr_desc,
+                            row()
+                                .gap(10.0)
+                                .center_y()
+                                .child(model_badge(
+                                    p,
+                                    s.vocal_sep_installed,
+                                    s.vocal_sep_downloading,
+                                    uvr_pct,
+                                ))
+                                .child(model_action(
+                                    p,
+                                    "set-vocal-sep-dl",
+                                    s.vocal_sep_installed,
+                                    s.vocal_sep_downloading,
+                                    s.vocal_sep_progress,
+                                    |s| s.send_cmd(BackendCmd::DownloadVocalSep),
+                                )),
                         ),
-                    ],
-                ))
-                .child(settings_group(
-                    p,
-                    "GigaAM v3 (Сбер)",
-                    vec![settings_row(
-                        p,
-                        "Статус и установка",
-                        &giga_status_txt,
-                        if s.gigaam_downloading {
-                            el().w(140.0)
-                                .h(6.0)
-                                .radius(3.0)
-                                .fill(rgba(p.bg_active))
-                                .child(
-                                    el().w((140.0 * s.gigaam_dl_progress.clamp(0.0, 1.0)).max(6.0))
-                                        .h(6.0)
-                                        .radius(3.0)
-                                        .fill(rgba(p.accent)),
-                                )
-                        } else {
-                            pill_btn(
-                                p,
-                                "set-gigaam-dl",
-                                "Скачать / обновить",
-                                !s.gigaam_installed,
-                                32.0,
-                                |s| {
-                                    s.send_cmd(BackendCmd::DownloadGigaAm);
-                                },
-                            )
-                        },
-                    )],
-                ))
-                .child(settings_group(
-                    p,
-                    "Отделение вокала (UVR)",
-                    vec![
                         settings_row(
                             p,
-                            "Использовать перед распознаванием",
-                            "Снижает влияние баса и бита на плотных треках.",
+                            "Отделять вокал автоматически",
+                            "Помогает, если бит и бас заглушают голос.",
                             tactile_switch(
                                 p,
                                 "set-vocal-sep",
@@ -4052,58 +4136,16 @@ fn settings_section_body(s: &State, p: Palette) -> El {
                                 |s| s.use_vocal_sep = !s.use_vocal_sep,
                             ),
                         ),
-                        settings_row(
-                            p,
-                            "Модель UVR",
-                            &if s.vocal_sep_downloading {
-                                format!(
-                                    "{}% · {}",
-                                    (s.vocal_sep_progress.clamp(0.0, 1.0) * 100.0).round() as u32,
-                                    s.vocal_sep_note.as_deref().unwrap_or("Загрузка...")
-                                )
-                            } else if s.vocal_sep_installed {
-                                s.vocal_sep_note
-                                    .clone()
-                                    .unwrap_or_else(|| "Установлено".to_owned())
-                            } else {
-                                s.vocal_sep_note.clone().unwrap_or_else(|| {
-                                    "Не установлено · UVR_MDXNET_1_9703.onnx".to_owned()
-                                })
-                            },
-                            if s.vocal_sep_downloading {
-                                el().w(140.0)
-                                    .h(6.0)
-                                    .radius(3.0)
-                                    .fill(rgba(p.bg_active))
-                                    .child(
-                                        el().w(
-                                            (140.0 * s.vocal_sep_progress.clamp(0.0, 1.0)).max(6.0)
-                                        )
-                                        .h(6.0)
-                                        .radius(3.0)
-                                        .fill(rgba(p.accent)),
-                                    )
-                            } else {
-                                pill_btn(
-                                    p,
-                                    "set-vocal-sep-dl",
-                                    "Скачать модель",
-                                    !s.vocal_sep_installed,
-                                    32.0,
-                                    |s| s.send_cmd(BackendCmd::DownloadVocalSep),
-                                )
-                            },
-                        ),
                     ],
                 ))
                 .child(settings_group(
                     p,
-                    "Синхронизация и кэш",
+                    "Готовые тексты",
                     vec![
                         settings_row(
                             p,
-                            "База LRC rustcloud-app/lyrics",
-                            "Сначала искать точный track_id.lrc в публичном репозитории, затем на lrclib.net.",
+                            "Общая база rustcloud-app/lyrics",
+                            "Сначала проверяет проверенные тексты сообщества, затем lrclib.net.",
                             tactile_switch(
                                 p,
                                 "set-community-lrc",
@@ -4114,8 +4156,8 @@ fn settings_section_body(s: &State, p: Palette) -> El {
                         ),
                         settings_row(
                             p,
-                            "Сохранённые LRC",
-                            "Удаляет локальный кэш и перезапрашивает текущий трек.",
+                            "Кэш текстов",
+                            "Удаляет сохранённые LRC и загружает текст текущего трека заново.",
                             pill_btn(
                                 p,
                                 "set-lyrics-clear",
@@ -6880,6 +6922,94 @@ fn eq_style_h_slider(
 }
 
 /// Modal dialog showing available OTA update release notes, progress, and actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MdBlock {
+    Gap,
+    Rule,
+    Heading(String),
+    Bullet { indent: usize, text: String },
+    Quote(String),
+    Paragraph(String),
+}
+
+fn strip_inline_md(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // Convert [label](url) to label
+        if chars[i] == '['
+            && let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ']')
+        {
+            let close = i + 1 + close_rel;
+            if chars.get(close + 1) == Some(&'(')
+                && let Some(end_rel) = chars[close + 2..].iter().position(|&c| c == ')')
+            {
+                out.extend(&chars[i + 1..close]);
+                i = close + 2 + end_rel + 1;
+                continue;
+            }
+        }
+        // Strip inline markdown markers (** __ ` *)
+        if chars[i] == '*' || chars[i] == '`' {
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn parse_md_blocks(raw: &str) -> Vec<MdBlock> {
+    // Normalize CRLF and escaped literal "\n" sequences from JSON payloads.
+    let normalized = raw.replace("\r\n", "\n").replace("\\n", "\n");
+    let mut blocks = Vec::new();
+    for raw_line in normalized.lines() {
+        let leading_spaces = raw_line.chars().take_while(|c| *c == ' ').count();
+        let line = raw_line.trim();
+        if line.is_empty() {
+            blocks.push(MdBlock::Gap);
+            continue;
+        }
+        if line.len() >= 3 && line.chars().all(|c| c == '-' || c == '*' || c == '_') {
+            blocks.push(MdBlock::Rule);
+            continue;
+        }
+        if let Some(h) = line
+            .strip_prefix("### ")
+            .or_else(|| line.strip_prefix("## "))
+            .or_else(|| line.strip_prefix("# "))
+        {
+            blocks.push(MdBlock::Heading(strip_inline_md(h.trim())));
+            continue;
+        }
+        if let Some(q) = line.strip_prefix("> ") {
+            blocks.push(MdBlock::Quote(strip_inline_md(q.trim())));
+            continue;
+        }
+        if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            blocks.push(MdBlock::Bullet {
+                indent: (leading_spaces / 2).min(2),
+                text: strip_inline_md(item.trim()),
+            });
+            continue;
+        }
+        let ordered = line
+            .split_once(". ")
+            .filter(|(num, _)| !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()));
+        if let Some((_, item)) = ordered {
+            blocks.push(MdBlock::Bullet {
+                indent: (leading_spaces / 2).min(2),
+                text: strip_inline_md(item.trim()),
+            });
+            continue;
+        }
+        blocks.push(MdBlock::Paragraph(strip_inline_md(line)));
+    }
+    blocks
+}
+
 fn update_modal(s: &State, p: Palette) -> El {
     let Some(ref info) = s.update_info else {
         return el();
@@ -6892,56 +7022,77 @@ fn update_modal(s: &State, p: Palette) -> El {
             text("Список изменений не указан.")
                 .font(ty::CAPTION)
                 .color(rgba(p.text_2))
-                .w_full(),
+                .w_full()
+                .min_w(0.0),
         );
     } else {
-        for raw_line in raw_body.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() {
-                notes = notes.child(el().h(4.0));
-                continue;
-            }
-            if let Some(heading) = line
-                .strip_prefix("### ")
-                .or_else(|| line.strip_prefix("## "))
-                .or_else(|| line.strip_prefix("# "))
-            {
-                notes = notes.child(
-                    text(heading.trim().to_owned())
-                        .font(ty::UI_MEDIUM)
-                        .color(rgba(p.text_1))
-                        .w_full(),
-                );
-            } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-                notes = notes.child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(8.0)
-                        .child(
-                            el().w(4.0)
-                                .h(4.0)
-                                .mt(7.0)
-                                .radius(2.0)
-                                .shrink()
-                                .fill(rgba(p.accent))
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            text(item.trim().to_owned())
-                                .font(ty::CAPTION)
-                                .color(rgba(p.text_2))
-                                .grow(1.0)
-                                .min_w(0.0),
-                        ),
-                );
-            } else {
-                notes = notes.child(
-                    text(line.to_owned())
-                        .font(ty::CAPTION)
-                        .color(rgba(p.text_2))
-                        .w_full(),
-                );
+        for block in parse_md_blocks(raw_body) {
+            match block {
+                MdBlock::Gap => {
+                    notes = notes.child(el().h(4.0));
+                }
+                MdBlock::Rule => {
+                    notes = notes.child(el().w_full().h(1.0).my(3.0).fill(rgba(p.line_subtle)));
+                }
+                MdBlock::Heading(h) => {
+                    notes = notes.child(
+                        text(h)
+                            .font(ty::UI_MEDIUM)
+                            .color(rgba(p.text_1))
+                            .w_full()
+                            .min_w(0.0),
+                    );
+                }
+                MdBlock::Quote(q) => {
+                    notes = notes.child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .child(el().w(2.0).shrink().fill(rgba(p.accent.with_alpha(150))))
+                            .child(
+                                text(q)
+                                    .font(ty::CAPTION)
+                                    .color(rgba(p.text_2))
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            ),
+                    );
+                }
+                MdBlock::Bullet { indent, text: item } => {
+                    notes = notes.child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .pl(indent as f32 * 14.0)
+                            .gap(8.0)
+                            .child(
+                                el().w(4.0)
+                                    .h(4.0)
+                                    .mt(7.0)
+                                    .radius(2.0)
+                                    .shrink()
+                                    .fill(rgba(p.accent))
+                                    .a11y_hidden(),
+                            )
+                            .child(
+                                text(item)
+                                    .font(ty::CAPTION)
+                                    .color(rgba(p.text_2))
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            ),
+                    );
+                }
+                MdBlock::Paragraph(line) => {
+                    notes = notes.child(
+                        text(line)
+                            .font(ty::CAPTION)
+                            .color(rgba(p.text_2))
+                            .w_full()
+                            .min_w(0.0),
+                    );
+                }
             }
         }
     }
@@ -7466,7 +7617,7 @@ fn mini_karaoke_panel(s: &State, p: Palette) -> El {
         LyricsStatus::Idle | LyricsStatus::Loading => col()
             .key("mini-karaoke-loading")
             .grow(1.0)
-            .min_w(260.0)
+            .min_w(0.0)
             .h(188.0)
             .justify_center()
             .gap(12.0)
@@ -7508,7 +7659,7 @@ fn mini_karaoke_panel(s: &State, p: Palette) -> El {
             col()
                 .key("mini-karaoke-empty")
                 .grow(1.0)
-                .min_w(260.0)
+                .min_w(0.0)
                 .h(188.0)
                 .center()
                 .gap(14.0)
@@ -7544,10 +7695,13 @@ fn mini_karaoke_panel(s: &State, p: Palette) -> El {
                         _ => "Auto",
                     };
                     let mut picker_col =
-                        col().center().gap(8.0).child(
+                        col().w_full().min_w(0.0).center().gap(8.0).child(
                             row()
+                                .w_full()
+                                .min_w(0.0)
                                 .gap(8.0)
-                                .center_y()
+                                .center()
+                                .flex_wrap()
                                 .child(
                                     row()
                                         .key("lyrics-transcribe-btn")
@@ -7712,16 +7866,22 @@ fn mini_karaoke_panel(s: &State, p: Palette) -> El {
                         .gap(10.0)
                         .center_y()
                         .child(
-                            el().grow(1.0)
+                            row()
+                                .grow(1.0)
                                 .min_w(80.0)
                                 .h(2.5)
                                 .radius(1.5)
                                 .fill(rgba(p.text_1.with_alpha(30)))
+                                .clip_rounded(1.5)
                                 .child(
-                                    el().w((260.0 * progress.clamp(0.0, 1.0)).max(4.0))
+                                    el().grow(progress.clamp(0.0, 1.0).max(0.0001))
                                         .h(2.5)
                                         .radius(1.5)
                                         .fill(rgba(p.accent)),
+                                )
+                                .child(
+                                    el().grow((1.0 - progress.clamp(0.0, 1.0)).max(0.0001))
+                                        .h(2.5),
                                 ),
                         )
                         .child(
@@ -8487,4 +8647,39 @@ fn karaoke_overlay(s: &State, p: Palette) -> El {
         ),
     )
     .child(player_dock(s, p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_md_blocks_handles_release_notes_and_inline_markup() {
+        let md = "## Что нового\r\n- **Фикс** `upd-notes` [релиз](https://example.com)\\n  - Вложенный пункт\n1. Второй шаг\n---\n> Важно";
+        let blocks = parse_md_blocks(md);
+        assert_eq!(blocks[0], MdBlock::Heading("Что нового".to_owned()));
+        assert_eq!(
+            blocks[1],
+            MdBlock::Bullet {
+                indent: 0,
+                text: "Фикс upd-notes релиз".to_owned(),
+            }
+        );
+        assert_eq!(
+            blocks[2],
+            MdBlock::Bullet {
+                indent: 1,
+                text: "Вложенный пункт".to_owned(),
+            }
+        );
+        assert_eq!(
+            blocks[3],
+            MdBlock::Bullet {
+                indent: 0,
+                text: "Второй шаг".to_owned(),
+            }
+        );
+        assert_eq!(blocks[4], MdBlock::Rule);
+        assert_eq!(blocks[5], MdBlock::Quote("Важно".to_owned()));
+    }
 }
