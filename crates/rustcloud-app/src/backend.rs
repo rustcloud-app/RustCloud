@@ -4717,15 +4717,24 @@ fn launch_update_swap(zip_path: &std::path::Path) -> Result<(), String> {
             .unwrap_or(parent)
             .join("rustcloud-extracted");
         let _ = std::fs::remove_dir_all(&stage);
+        let auth_src = stage.join("rustcloud-auth.exe");
+        let auth_dst = exe
+            .parent()
+            .map(|d| d.join("rustcloud-auth.exe"))
+            .unwrap_or_else(|| PathBuf::from("rustcloud-auth.exe"));
         let script = format!(
             "Start-Sleep -Milliseconds 900; \
              Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force; \
              Copy-Item -LiteralPath '{}' -Destination '{}' -Force; \
+             if (Test-Path -LiteralPath '{}') {{ Copy-Item -LiteralPath '{}' -Destination '{}' -Force }}; \
              Start-Process -FilePath '{}'",
             zip_path.display(),
             stage.display(),
             stage.join("rustcloud-app.exe").display(),
             exe.display(),
+            auth_src.display(),
+            auth_src.display(),
+            auth_dst.display(),
             exe.display()
         );
         let mut ps = std::process::Command::new("powershell");

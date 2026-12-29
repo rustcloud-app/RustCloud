@@ -489,7 +489,7 @@ pub fn waveform_scrubber(p: Palette, w: WaveSpec<'_>) -> El {
             .w(2.0)
             .h(w.height)
             .radius(1.0)
-            .fill(Color::WHITE.alpha(0.92))
+            .fill(Color::WHITE.alpha(0.92 * (p.text_1.a as f32 / 255.0)))
             .a11y_hidden()
     } else {
         row()
@@ -504,7 +504,7 @@ pub fn waveform_scrubber(p: Palette, w: WaveSpec<'_>) -> El {
                 el().w(2.0)
                     .h(w.height)
                     .radius(1.0)
-                    .fill(Color::WHITE.alpha(0.92))
+                    .fill(Color::WHITE.alpha(0.92 * (p.text_1.a as f32 / 255.0)))
                     .a11y_hidden(),
             )
             .child(el().grow((1.0 - clamped_prog).max(0.0001)).a11y_hidden())

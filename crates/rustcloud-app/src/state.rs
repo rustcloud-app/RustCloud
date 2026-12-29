@@ -1602,7 +1602,14 @@ impl State {
     }
 
     pub fn submit_oauth_token(&mut self) {
-        let token = self.oauth_input.expose_secret(|s| s.trim().to_owned());
+        let token = self.oauth_input.expose_secret(|s| {
+            let trimmed = s.trim().trim_matches('"').trim_matches('\'');
+            trimmed
+                .strip_prefix("oauth_token=")
+                .unwrap_or(trimmed)
+                .trim()
+                .to_owned()
+        });
         self.oauth_input.clear_and_hide();
         if token.is_empty() {
             self.auth_error = Some("Сначала вставьте oauth_token".to_owned());

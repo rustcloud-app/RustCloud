@@ -33,13 +33,14 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release -p rustcloud-app
+        run: cargo build --release -p rustcloud-app -p rustcloud-auth
 
       - name: Package portable archive
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/rustcloud-win-x64 | Out-Null
           Copy-Item target/release/rustcloud-app.exe dist/rustcloud-win-x64/
+          Copy-Item target/release/rustcloud-auth.exe dist/rustcloud-win-x64/
           Copy-Item README.md, LICENSE dist/rustcloud-win-x64/
           Compress-Archive -Path dist/rustcloud-win-x64/* -DestinationPath dist/rustcloud-win-x64.zip -Force
           $hash = (Get-FileHash dist/rustcloud-win-x64.zip -Algorithm SHA256).Hash.ToLower()

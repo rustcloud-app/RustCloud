@@ -31,7 +31,7 @@ use crate::widgets::{
 
 /// Returns waveform bars for the active track. In `FFT` mode, maps live spectrum bands
 /// directly from bass (left) through mids to treble (right).
-fn active_wave_bars(s: &State, seed: u32, bars_count: usize) -> Option<Vec<f32>> {
+pub(crate) fn active_wave_bars(s: &State, seed: u32, bars_count: usize) -> Option<Vec<f32>> {
     let _ = seed;
     if s.waveform == WaveformStyle::Fft
         && !s.auto_eco
@@ -2988,7 +2988,13 @@ fn scale_rgb(rgb: u32, factor: f32) -> u32 {
 }
 
 /// Renders one of the 4 approved cover-tinted backgrounds (zero photo projection, zero hard circles).
-fn hero_bg_layers(s: &State, _p: Palette, art_hex: u32, _pulse: f32, fullscreen: bool) -> Vec<El> {
+pub(crate) fn hero_bg_layers(
+    s: &State,
+    _p: Palette,
+    art_hex: u32,
+    _pulse: f32,
+    fullscreen: bool,
+) -> Vec<El> {
     let tr = s.current_track();
     let has_real_cover = s.dominant_accent_url.is_some()
         && s.dominant_accent_url.as_deref() == tr.artwork_url.as_deref();
@@ -4524,7 +4530,7 @@ fn role_badge(tier: &str, p: Palette, size: f32) -> El {
         .child(icon(&icons::BADGE, size).color(color).a11y_hidden())
 }
 
-fn eq_fader_bay(s: &State, p: Palette) -> El {
+pub(crate) fn eq_fader_bay(s: &State, p: Palette) -> El {
     const FREQ_LABELS: [&str; 10] = [
         "31", "62", "125", "250", "500", "1K", "2K", "4K", "8K", "16K",
     ];
@@ -4838,7 +4844,7 @@ fn settings_row(p: Palette, title: &str, desc: &str, control: El) -> El {
 }
 
 /// Floating Player Dock anchored over the bottom of the inset canvas.
-fn player_dock(s: &State, p: Palette) -> El {
+pub(crate) fn player_dock(s: &State, p: Palette) -> El {
     let tr = s.current_track();
     let cur_id = tr.id;
     let liked = tr.liked;
@@ -5538,7 +5544,8 @@ fn auth_modal(s: &State, p: Palette) -> El {
                                 .gap(8.0)
                                 .center_y()
                                 .child(
-                                    el().grow(1.0)
+                                    row()
+                                        .grow(1.0)
                                         .min_w(0.0)
                                         .h(34.0)
                                         .px(10.0)
@@ -5547,11 +5554,14 @@ fn auth_modal(s: &State, p: Palette) -> El {
                                         .fill(rgba(p.bg_elevated))
                                         .border(0.5, rgba(p.line_strong))
                                         .clip_rounded(radius::MD)
+                                        .on_press(|_: &mut State, tx: &mut Tx| {
+                                            tx.focus("auth-oauth-input", false);
+                                        })
                                         .child(
                                             secret_input(&s.oauth_input, ty::MONO_DATA)
                                                 .key("auth-oauth-input")
                                                 .label("SoundCloud OAuth токен")
-                                                .w_full()
+                                                .grow(1.0)
                                                 .min_w(0.0)
                                                 .color(rgba(p.text_1))
                                                 .placeholder("2-xxxxxx-xxxxxxxx", rgba(p.text_3))
@@ -5657,7 +5667,8 @@ fn oauth_settings_row(s: &State, p: Palette) -> El {
             .gap(8.0)
             .center_y()
             .child(
-                el().w(168.0)
+                row()
+                    .w(168.0)
                     .min_w(0.0)
                     .h(32.0)
                     .px(10.0)
@@ -5666,11 +5677,14 @@ fn oauth_settings_row(s: &State, p: Palette) -> El {
                     .fill(rgba(p.bg_canvas))
                     .border(0.5, rgba(p.line_strong))
                     .clip_rounded(radius::MD)
+                    .on_press(|_: &mut State, tx: &mut Tx| {
+                        tx.focus("oauth-input", false);
+                    })
                     .child(
                         secret_input(&s.oauth_input, ty::MONO_DATA)
                             .key("oauth-input")
                             .label("SoundCloud OAuth токен")
-                            .w_full()
+                            .grow(1.0)
                             .min_w(0.0)
                             .color(rgba(p.text_1))
                             .placeholder("oauth_token", rgba(p.text_3))
@@ -5726,7 +5740,7 @@ fn oauth_settings_row(s: &State, p: Palette) -> El {
 type PaletteAction = (&'static str, &'static str, fn(&mut State));
 
 /// `Ctrl+K` glassmorphic Command Palette (`A3`) with live debounced SoundCloud search + `/resolve` URL preview.
-fn command_palette(s: &State, p: Palette) -> El {
+pub(crate) fn command_palette(s: &State, p: Palette) -> El {
     let query = s.search_input.text.trim();
     let is_url = is_soundcloud_url(query);
     let is_loading = s.search_loading || (is_url && s.resolve_loading);
@@ -7590,7 +7604,7 @@ fn add_to_playlist_modal(s: &State, p: Palette) -> El {
 
 /// Renders one lyric line with word-by-word karaoke coloring (spoken white, current accent, upcoming muted).
 /// Pure typography with zero drop-shadow boxes; wraps long lines cleanly inside container width.
-fn karaoke_word_row(
+pub(crate) fn karaoke_word_row(
     p: Palette,
     line: &LyricLine,
     word_idx: usize,
