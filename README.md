@@ -5,6 +5,10 @@
 <h1 align="center">RustCloud</h1>
 
 <p align="center">
+  <strong>Русский</strong> · <a href="README.en.md">English</a>
+</p>
+
+<p align="center">
   Нативный десктопный клиент SoundCloud для Windows на Rust с GPU-интерфейсом Rune.
 </p>
 
