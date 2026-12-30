@@ -118,12 +118,6 @@ pub static SHUFFLE: Icon = Icon {
     body: r#"<path d="M2.2 4.6h2.2l5.6 6.8h3.8M11.8 9.4l2 2-2 2M2.2 11.4h2.2l1.8-2.2M10 4.6h3.8m-2-2 2 2-2 2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
-pub static REPEAT: Icon = Icon {
-    name: "repeat",
-    view: 16.0,
-    body: r#"<path d="M3 6.5V5a1.5 1.5 0 0 1 1.5-1.5h8.2M10.8 1.9l1.9 1.6-1.9 1.6M13 9.5V11a1.5 1.5 0 0 1-1.5 1.5H3.3m1.9-1.6-1.9 1.6 1.9 1.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
-};
-
 pub static VOLUME: Icon = Icon {
     name: "volume",
     view: 16.0,
@@ -252,6 +246,12 @@ pub static CHEVRON_DOWN: Icon = Icon {
     body: r#"<path d="M4.2 6.2 8 10l3.8-3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
+pub static CHEVRON_UP: Icon = Icon {
+    name: "chevron-up",
+    view: 16.0,
+    body: r#"<path d="M4.2 9.8 8 6l3.8 3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 pub static TRASH: Icon = Icon {
     name: "trash",
     view: 16.0,
@@ -298,12 +298,6 @@ pub static EDIT: Icon = Icon {
     name: "edit",
     view: 16.0,
     body: r#"<path d="M11.3 2.7a1.4 1.4 0 0 1 2 2L5.6 12.4 2.7 13.3l.9-2.9 7.7-7.7Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
-};
-
-pub static REPOST: Icon = Icon {
-    name: "repost",
-    view: 16.0,
-    body: r#"<path d="M3 6.2V5a1.5 1.5 0 0 1 1.5-1.5h7.2M9.8 1.8l2 1.7-2 1.7M13 9.8V11a1.5 1.5 0 0 1-1.5 1.5H4.3M6.2 14.2l-2-1.7 2-1.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
 pub static UPLOAD: Icon = Icon {

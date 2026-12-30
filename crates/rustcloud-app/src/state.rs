@@ -18,7 +18,7 @@ use crate::backend::{
 };
 
 const SEARCH_DEBOUNCE_SECS: f64 = 0.28;
-const MAX_ARTWORK_CACHE: usize = 96;
+const MAX_ARTWORK_CACHE: usize = 220;
 const BOOT_INTRO_SECS: f64 = 0.42;
 const BOOT_GLIDE_SECS: f64 = 0.52;
 const BOOT_HOLD_MAX_SECS: f64 = 15.0;
@@ -27,11 +27,27 @@ const MARQUEE_PX_PER_CHAR: f32 = 7.2;
 const MARQUEE_VIEWPORT_PX: f32 = 148.0;
 const MARQUEE_SPEED_PX_PER_SEC: f32 = 24.0;
 
+#[derive(Debug, Clone)]
+pub struct ToastItem {
+    pub message: String,
+    pub is_error: bool,
+    pub created_at: f64,
+    pub expires_at: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FeedTab {
+    #[default]
+    Recommended,
+    Following,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LikesTab {
     #[default]
     SoundCloud,
     Local,
+    Offline,
     History,
 }
 
@@ -46,6 +62,8 @@ pub enum SettingsSection {
     Shortcuts,
     Account,
     Storage,
+    #[cfg(any(debug_assertions, feature = "test-harness"))]
+    Debug,
 }
 
 impl SettingsSection {
@@ -59,6 +77,8 @@ impl SettingsSection {
             Self::Shortcuts => "Горячие клавиши",
             Self::Account => "Аккаунт",
             Self::Storage => "Кэш и офлайн",
+            #[cfg(any(debug_assertions, feature = "test-harness"))]
+            Self::Debug => "Отладка",
         }
     }
 
@@ -74,6 +94,8 @@ impl SettingsSection {
             Self::Shortcuts => "Быстрое управление плеером, поиском и панелями.",
             Self::Account => "Вход через браузер и управление сессией в Диспетчере Windows.",
             Self::Storage => "Индекс SQLite, LRU-кэш аудио и офлайн-загрузки.",
+            #[cfg(any(debug_assertions, feature = "test-harness"))]
+            Self::Debug => "Тестирование окон, тостов и состояний (только в debug/test-сборках).",
         }
     }
 }
@@ -371,6 +393,7 @@ pub struct State {
     pub tracks: Vec<UiTrack>,
     pub queue: Vec<UiTrack>,
     pub active_queue_idx: usize,
+    pub audio_loaded_id: u64,
     pub active_mix: Option<UiMix>,
     pub active_artist: Option<UiArtist>,
     pub artist_tab: ArtistTab,
@@ -471,8 +494,8 @@ pub struct State {
     pub resume_positions: std::collections::HashMap<u64, f32>,
     pub likes_tab: LikesTab,
     pub local_liked_tracks: Vec<UiTrack>,
+    pub offline_tracks: Vec<UiTrack>,
     pub history_tracks: Vec<UiTrack>,
-    pub reposted_track_ids: std::collections::HashSet<u64>,
     pub offline_list: Vec<(u64, String, String, u64)>,
     pub whisper_installed: bool,
     pub whisper_downloading: bool,
@@ -528,6 +551,36 @@ pub struct State {
     pub artist_req_id: u64,
     pub resolve_req_id: u64,
     pub clock_secs: f64,
+    pub toasts: Vec<ToastItem>,
+    pub onboarding_checked: bool,
+    pub onboarding_step: u8,
+    pub auth_step: u8,
+    pub feed_tab: FeedTab,
+    pub feed_cursor: usize,
+    pub feed_rec_tracks: Vec<UiTrack>,
+    pub feed_rec_req_id: u64,
+    pub feed_rec_loading: bool,
+    pub feed_seed_idx: usize,
+    pub feed_skipped_ids: HashSet<u64>,
+    pub feed_preview_track_id: u64,
+    pub feed_preview_playing: bool,
+    pub feed_preview_pos_sec: f32,
+    pub feed_preview_dur_sec: f32,
+    pub feed_preview_start_ratio: f32,
+    pub feed_preview_end_ratio: f32,
+    pub feed_preview_waveform: Option<Vec<f32>>,
+    pub feed_comments: Vec<UiComment>,
+    pub feed_prev_card: Option<UiTrack>,
+    pub feed_anim_dir: i8,
+    pub feed_anim_started_at: f64,
+    pub feed_last_wheel_at: f64,
+    pub feed_live_fft: Option<[f32; rustcloud_audio::FFT_BANDS]>,
+    pub feed_wave_w: f32,
+    pub feed_stage_h: f32,
+    pub feed_preview_active: bool,
+    pub feed_card_palettes: HashMap<String, [u32; 4]>,
+    pub trends_loading: bool,
+    pub debug_simulate_no_auth_exe: bool,
     pub cmd_tx: Option<Sender<BackendCmd>>,
     pub evt_rx: Option<Receiver<BackendEvent>>,
     pub deferred_events: Vec<BackendEvent>,
@@ -549,6 +602,7 @@ impl Default for State {
             tracks: demo_ui_tracks(),
             queue: demo_ui_tracks(),
             active_queue_idx: 0,
+            audio_loaded_id: 0,
             active_mix: None,
             active_artist: None,
             artist_tab: ArtistTab::Tracks,
@@ -649,8 +703,8 @@ impl Default for State {
             resume_positions: std::collections::HashMap::new(),
             likes_tab: LikesTab::SoundCloud,
             local_liked_tracks: Vec::new(),
+            offline_tracks: Vec::new(),
             history_tracks: Vec::new(),
-            reposted_track_ids: std::collections::HashSet::new(),
             offline_list: Vec::new(),
             whisper_installed: false,
             whisper_downloading: false,
@@ -699,6 +753,36 @@ impl Default for State {
             artist_req_id: 0,
             resolve_req_id: 0,
             clock_secs: 0.0,
+            toasts: Vec::new(),
+            onboarding_checked: false,
+            onboarding_step: 0,
+            auth_step: 0,
+            feed_tab: FeedTab::Recommended,
+            feed_cursor: 0,
+            feed_rec_tracks: Vec::new(),
+            feed_rec_req_id: 0,
+            feed_rec_loading: false,
+            feed_seed_idx: 0,
+            feed_skipped_ids: HashSet::new(),
+            feed_preview_track_id: 0,
+            feed_preview_playing: false,
+            feed_preview_pos_sec: 0.0,
+            feed_preview_dur_sec: 0.0,
+            feed_preview_start_ratio: 0.45,
+            feed_preview_end_ratio: 0.65,
+            feed_preview_waveform: None,
+            feed_comments: Vec::new(),
+            feed_prev_card: None,
+            feed_anim_dir: 1,
+            feed_anim_started_at: 0.0,
+            feed_last_wheel_at: 0.0,
+            feed_live_fft: None,
+            feed_wave_w: 0.0,
+            feed_stage_h: 0.0,
+            feed_preview_active: false,
+            feed_card_palettes: HashMap::new(),
+            trends_loading: false,
+            debug_simulate_no_auth_exe: false,
             cmd_tx: None,
             evt_rx: None,
             deferred_events: Vec::new(),
@@ -877,6 +961,7 @@ impl State {
             self.comments.clear();
         }
         let tr = self.queue[self.active_queue_idx].clone();
+        self.audio_loaded_id = tr.id;
         self.push_history(tr.clone());
         let (track_id, waveform_url) = (tr.id, tr.waveform_url.clone());
         let (transcoding_url, ext, is_hls, duration_sec) = (
@@ -1081,13 +1166,6 @@ impl State {
         self.disliked_ids.contains(&track_id)
     }
 
-    pub fn toggle_like(&mut self, idx: usize) {
-        let Some(id) = self.tracks.get(idx).map(|t| t.id) else {
-            return;
-        };
-        self.toggle_like_id(id);
-    }
-
     pub fn toggle_like_id(&mut self, track_id: u64) {
         let mut target_track: Option<UiTrack> = None;
         let mut new_liked = false;
@@ -1097,6 +1175,7 @@ impl State {
             &mut self.recent_tracks,
             &mut self.related_tracks,
             &mut self.feed_tracks,
+            &mut self.feed_rec_tracks,
             &mut self.search_results,
         ] {
             if let Some(tr) = list.iter_mut().find(|t| t.id == track_id) {
@@ -1122,10 +1201,40 @@ impl State {
             new_liked = false;
             target_track = Some(tr.clone());
         }
+        if target_track.is_none()
+            && let Some(tr) = self.local_liked_tracks.iter().find(|t| t.id == track_id)
+        {
+            new_liked = false;
+            target_track = Some(tr.clone());
+        }
+        if target_track.is_none()
+            && let Some(tr) = self.history_tracks.iter().find(|t| t.id == track_id)
+        {
+            new_liked = !tr.liked;
+            target_track = Some(tr.clone());
+        }
+        if target_track.is_none()
+            && let Some(tr) = self.offline_tracks.iter().find(|t| t.id == track_id)
+        {
+            new_liked = !tr.liked;
+            target_track = Some(tr.clone());
+        }
         if let Some(mut track) = target_track {
             track.liked = new_liked;
+            for t in self
+                .history_tracks
+                .iter_mut()
+                .chain(self.offline_tracks.iter_mut())
+                .filter(|t| t.id == track_id)
+            {
+                t.liked = new_liked;
+            }
             // Route likes cleanly: authenticated sessions update SoundCloud likes; guests update Local likes.
+            // Unliking always clears the track from Local likes as well so fallback likes cannot get stuck.
             let target_list = if self.auth_user.is_some() {
+                if !new_liked {
+                    self.local_liked_tracks.retain(|t| t.id != track_id);
+                }
                 &mut self.liked_tracks
             } else {
                 &mut self.local_liked_tracks
@@ -1190,6 +1299,7 @@ impl State {
     }
 
     pub fn navigate(&mut self, next: Route) {
+        let prev = self.route;
         if self.route != next {
             if self.nav_history.is_empty() {
                 self.nav_history.push(self.route);
@@ -1199,6 +1309,12 @@ impl State {
             self.nav_history.push(next);
             self.nav_index = self.nav_history.len() - 1;
             self.route = next;
+        }
+        if prev == Route::Feed && next != Route::Feed {
+            self.stop_feed_preview();
+        }
+        if next == Route::Feed && prev != Route::Feed {
+            self.on_enter_feed();
         }
         if next == Route::Track {
             self.fetch_lyrics_for_current();
@@ -1218,9 +1334,16 @@ impl State {
         if !self.can_go_back() {
             return false;
         }
+        let prev = self.route;
         self.nav_index -= 1;
-        self.route = self.nav_history[self.nav_index];
+        let next = self.nav_history[self.nav_index];
+        self.route = next;
         self.palette_open = false;
+        if prev == Route::Feed && next != Route::Feed {
+            self.stop_feed_preview();
+        } else if next == Route::Feed && prev != Route::Feed {
+            self.on_enter_feed();
+        }
         true
     }
 
@@ -1228,9 +1351,16 @@ impl State {
         if !self.can_go_forward() {
             return false;
         }
+        let prev = self.route;
         self.nav_index += 1;
-        self.route = self.nav_history[self.nav_index];
+        let next = self.nav_history[self.nav_index];
+        self.route = next;
         self.palette_open = false;
+        if prev == Route::Feed && next != Route::Feed {
+            self.stop_feed_preview();
+        } else if next == Route::Feed && prev != Route::Feed {
+            self.on_enter_feed();
+        }
         true
     }
 
@@ -1299,8 +1429,12 @@ impl State {
     }
 
     pub fn set_genre(&mut self, genre: Genre) {
+        let changed = self.genre != genre;
         self.genre = genre;
         if self.cmd_tx.is_some() {
+            if changed {
+                self.trends_loading = true;
+            }
             // Allow transient cover failures to retry when switching genres.
             for u in self.tracks.iter().filter_map(|t| t.artwork_url.as_ref()) {
                 self.failed_artwork.remove(u);
@@ -1329,6 +1463,11 @@ impl State {
     }
 
     pub fn toggle_playing(&mut self) {
+        let cur_id = self.current_track().id;
+        if !self.playing && self.cmd_tx.is_some() && self.audio_loaded_id != cur_id {
+            self.start_active_queue_track(false);
+            return;
+        }
         self.playing = !self.playing;
         self.send_cmd(BackendCmd::SetPlaying(self.playing));
     }
@@ -1689,7 +1828,11 @@ impl State {
                 genre,
                 tracks,
             } => {
-                if req_id < self.trending_req_id || tracks.is_empty() {
+                if req_id < self.trending_req_id {
+                    return;
+                }
+                self.trends_loading = false;
+                if tracks.is_empty() {
                     return;
                 }
                 if genre == self.genre || req_id == self.trending_req_id {
@@ -1752,6 +1895,9 @@ impl State {
                 self.failed_artwork.remove(&url);
                 if let Some(ref cache) = self.image_cache {
                     let img = cache.load(bytes);
+                    if let Some(pal) = extract_cover_palette(&img) {
+                        self.feed_card_palettes.insert(url.clone(), pal);
+                    }
                     self.artwork_order.retain(|u| u != &url);
                     self.artwork_order.push_back(url.clone());
                     self.artwork_cache.insert(url, img);
@@ -1806,15 +1952,25 @@ impl State {
                 let clone = self.history_tracks.clone();
                 self.queue_artwork_for_tracks(&clone);
             }
-            BackendEvent::RepostChanged { track_id, reposted } => {
-                if reposted {
-                    self.reposted_track_ids.insert(track_id);
-                } else {
-                    self.reposted_track_ids.remove(&track_id);
-                }
-            }
             BackendEvent::OfflineListLoaded(list) => {
                 self.offline_list = list;
+            }
+            BackendEvent::OfflineTracksLoaded(tracks) => {
+                let ids: HashSet<u64> = tracks.iter().map(|t| t.id).collect();
+                for t in self
+                    .tracks
+                    .iter_mut()
+                    .chain(self.queue.iter_mut())
+                    .chain(self.recent_tracks.iter_mut())
+                    .chain(self.liked_tracks.iter_mut())
+                    .chain(self.local_liked_tracks.iter_mut())
+                    .chain(self.history_tracks.iter_mut())
+                {
+                    t.offline = ids.contains(&t.id);
+                }
+                self.offline_tracks = tracks;
+                let clone = self.offline_tracks.clone();
+                self.queue_artwork_for_tracks(&clone);
             }
             BackendEvent::ResumePositionsLoaded(map) => {
                 self.resume_positions = map;
@@ -2006,8 +2162,34 @@ impl State {
                 }
             }
             BackendEvent::OfflineChanged { track_id, offline } => {
-                for t in self.tracks.iter_mut().filter(|t| t.id == track_id) {
+                for t in self
+                    .tracks
+                    .iter_mut()
+                    .chain(self.queue.iter_mut())
+                    .chain(self.recent_tracks.iter_mut())
+                    .chain(self.liked_tracks.iter_mut())
+                    .chain(self.local_liked_tracks.iter_mut())
+                    .chain(self.history_tracks.iter_mut())
+                    .chain(self.related_tracks.iter_mut())
+                    .chain(self.feed_tracks.iter_mut())
+                    .chain(self.feed_rec_tracks.iter_mut())
+                    .chain(self.search_results.iter_mut())
+                    .filter(|t| t.id == track_id)
+                {
                     t.offline = offline;
+                }
+                if let Some(ref mut mix) = self.active_mix {
+                    for t in mix.tracks.iter_mut().filter(|t| t.id == track_id) {
+                        t.offline = offline;
+                    }
+                }
+            }
+            BackendEvent::LikeFallback { track_id, liked } => {
+                // Keep each track in ONE tab only: if SoundCloud returned 403, drop it from
+                // `liked_tracks` so it lives strictly under `Локальные` instead of duplicating.
+                self.liked_tracks.retain(|t| t.id != track_id);
+                if liked {
+                    self.push_toast("Сервер отклонил лайк — сохранено локально", true);
                 }
             }
             BackendEvent::AudioState {
@@ -2164,6 +2346,414 @@ impl State {
                     self.followed_artist_ids.remove(&user_id);
                 }
             }
+            BackendEvent::FollowingsLoaded(ids) => {
+                for id in ids {
+                    self.followed_artist_ids.insert(id);
+                }
+            }
+            BackendEvent::OnboardingState(done) => {
+                if !done && !self.onboarding_checked && self.cmd_tx.is_some() {
+                    self.route = Route::Onboarding;
+                }
+                self.onboarding_checked = true;
+            }
+            BackendEvent::Toast { message, is_error } => {
+                self.push_toast(message, is_error);
+            }
+            BackendEvent::FeedMoreLoaded { req_id, tracks } => {
+                if req_id < self.feed_rec_req_id {
+                    return;
+                }
+                self.feed_rec_loading = false;
+                let was_empty = self.feed_rec_tracks.is_empty();
+                let mut seen: HashSet<u64> = self.feed_rec_tracks.iter().map(|t| t.id).collect();
+                let mut fresh: Vec<UiTrack> = tracks
+                    .into_iter()
+                    .filter(|t| !self.disliked_ids.contains(&t.id) && seen.insert(t.id))
+                    .collect();
+                // Diversity key catches both identical uploaders and reupload title prefixes (e.g. "ripsquad - ...").
+                let diversity_key = |t: &UiTrack| -> String {
+                    let prefix = t
+                        .title
+                        .split(['-', '—', '('])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if prefix.len() >= 4 {
+                        prefix
+                    } else {
+                        t.artist.trim().to_ascii_lowercase()
+                    }
+                };
+                while !fresh.is_empty() {
+                    let last = self.feed_rec_tracks.last();
+                    let last_artist = last.map(|t| t.artist.to_ascii_lowercase());
+                    let last_key = last.map(diversity_key);
+                    let idx = fresh
+                        .iter()
+                        .position(|t| {
+                            last_artist
+                                .as_deref()
+                                .is_none_or(|a| !t.artist.eq_ignore_ascii_case(a))
+                                && last_key.as_deref().is_none_or(|k| diversity_key(t) != k)
+                        })
+                        .unwrap_or(0);
+                    let picked = fresh.remove(idx);
+                    self.feed_rec_tracks.push(picked);
+                }
+                let clone = self.feed_rec_tracks.clone();
+                self.queue_artwork_for_tracks(&clone);
+                if was_empty
+                    && self.route == Route::Feed
+                    && self.feed_tab == FeedTab::Recommended
+                    && let Some(first) = self.feed_rec_tracks.first().cloned()
+                {
+                    self.play_feed_snippet(first);
+                }
+            }
+            BackendEvent::FeedPreviewWaveform { track_id, bars } => {
+                if self.feed_preview_track_id == track_id {
+                    self.feed_preview_waveform = Some(bars);
+                }
+            }
+            BackendEvent::FeedPreviewComments { track_id, comments } => {
+                if self.feed_preview_track_id == track_id {
+                    self.feed_comments = comments;
+                }
+            }
+            BackendEvent::FeedPreviewFft(bands) => {
+                if self.route == Route::Feed && self.feed_preview_playing {
+                    self.feed_live_fft = Some(*bands);
+                }
+            }
+            BackendEvent::FeedPreviewState {
+                track_id,
+                playing,
+                position_secs,
+                duration_secs,
+                finished,
+            } => {
+                if self.feed_preview_track_id != track_id {
+                    return;
+                }
+                if finished {
+                    self.feed_preview_playing = false;
+                    self.feed_live_fft = None;
+                    if self.route == Route::Feed {
+                        self.step_feed(1);
+                    }
+                    return;
+                }
+                self.feed_preview_playing = playing;
+                if duration_secs > 0.5 {
+                    self.feed_preview_dur_sec = duration_secs;
+                }
+                if !self.scrubbing {
+                    self.feed_preview_pos_sec = position_secs;
+                }
+            }
+        }
+    }
+
+    pub fn push_toast(&mut self, message: impl Into<String>, is_error: bool) {
+        let ttl = if is_error { 4.6 } else { 3.2 };
+        self.toasts.push(ToastItem {
+            message: message.into(),
+            is_error,
+            created_at: self.clock_secs,
+            expires_at: self.clock_secs + ttl,
+        });
+        if self.toasts.len() > 4 {
+            let drop_n = self.toasts.len() - 4;
+            self.toasts.drain(..drop_n);
+        }
+    }
+
+    pub fn tick_toasts(&mut self, now_secs: f64) -> bool {
+        let before = self.toasts.len();
+        self.toasts.retain(|t| t.expires_at > now_secs);
+        self.toasts.len() != before
+    }
+
+    pub fn complete_onboarding(&mut self) {
+        self.onboarding_checked = true;
+        self.onboarding_step = 0;
+        self.send_cmd(BackendCmd::CompleteOnboarding);
+        self.navigate(Route::Home);
+    }
+
+    /// Computes normalized `(start, end)` ratio for a 25-second middle-of-track Feed preview.
+    pub fn feed_snippet_window(duration_sec: u32) -> (f32, f32) {
+        if duration_sec < 35 {
+            return (0.0, 1.0);
+        }
+        let dur = duration_sec as f32;
+        let start = 0.45_f32;
+        let end = (start + 25.0 / dur).clamp(start + 0.05, 0.98);
+        (start, end)
+    }
+
+    /// Returns the clean infinite recommendation list (strictly `/related` from likes & history;
+    /// falls back to cached `related_tracks` only when offline/no API handle).
+    pub fn build_feed_recommendations(&self) -> Vec<UiTrack> {
+        if !self.feed_rec_tracks.is_empty() || self.cmd_tx.is_some() {
+            return self
+                .feed_rec_tracks
+                .iter()
+                .filter(|t| !self.disliked_ids.contains(&t.id))
+                .cloned()
+                .collect();
+        }
+        // Offline demo fallback (no backend handle).
+        self.related_tracks
+            .iter()
+            .chain(self.tracks.iter())
+            .filter(|t| !self.disliked_ids.contains(&t.id))
+            .cloned()
+            .collect()
+    }
+
+    pub fn active_feed_list(&self) -> Vec<UiTrack> {
+        match self.feed_tab {
+            FeedTab::Recommended => self.build_feed_recommendations(),
+            FeedTab::Following => self
+                .feed_tracks
+                .iter()
+                .filter(|t| !self.disliked_ids.contains(&t.id))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub fn on_enter_feed(&mut self) {
+        // Pause main playback cleanly without touching queue/history/player_dock.
+        if self.playing {
+            self.playing = false;
+            if self.cmd_tx.is_some() {
+                self.send_cmd(BackendCmd::SetPlaying(false));
+            }
+        }
+        if self.feed_tab == FeedTab::Recommended && self.feed_rec_tracks.len() < 6 {
+            self.request_more_feed();
+        }
+        let list = self.active_feed_list();
+        if let Some(tr) = list
+            .get(self.feed_cursor.min(list.len().saturating_sub(1)))
+            .cloned()
+        {
+            self.play_feed_snippet(tr);
+        }
+    }
+
+    pub fn request_more_feed(&mut self) {
+        if self.cmd_tx.is_none() || self.feed_rec_loading {
+            return;
+        }
+        let mut seen_seeds = HashSet::new();
+        let seeds: Vec<u64> = self
+            .liked_tracks
+            .iter()
+            .chain(self.local_liked_tracks.iter())
+            .chain(self.recent_tracks.iter())
+            .chain(self.history_tracks.iter())
+            .map(|t| t.id)
+            .filter(|id| seen_seeds.insert(*id))
+            .collect();
+        if seeds.is_empty() {
+            return;
+        }
+        // Jump across seeds instead of stepping sequentially through one cluster.
+        let stride = (seeds.len() / 3).max(1);
+        let seed_track_id = seeds[(self.feed_seed_idx.wrapping_mul(stride)) % seeds.len()];
+        self.feed_seed_idx = self.feed_seed_idx.wrapping_add(1);
+        self.feed_rec_loading = true;
+        self.feed_rec_req_id = self.feed_rec_req_id.wrapping_add(1);
+        self.send_cmd(BackendCmd::LoadFeedMore {
+            req_id: self.feed_rec_req_id,
+            seed_track_id,
+        });
+    }
+
+    pub fn set_feed_tab(&mut self, tab: FeedTab) {
+        self.feed_tab = tab;
+        self.feed_cursor = 0;
+        self.stop_feed_preview();
+        if tab == FeedTab::Recommended && self.feed_rec_tracks.len() < 6 {
+            self.request_more_feed();
+        }
+        let list = self.active_feed_list();
+        if let Some(tr) = list.first().cloned() {
+            self.play_feed_snippet(tr);
+        }
+    }
+
+    pub fn play_feed_snippet(&mut self, track: UiTrack) {
+        let (start_r, end_r) = Self::feed_snippet_window(track.duration_sec);
+        let dur_sec = track.duration_sec.max(1) as f32;
+        self.feed_preview_active = true;
+        self.feed_preview_track_id = track.id;
+        self.feed_preview_playing = true;
+        self.feed_preview_start_ratio = start_r;
+        self.feed_preview_end_ratio = end_r;
+        self.feed_preview_pos_sec = start_r * dur_sec;
+        self.feed_preview_dur_sec = dur_sec;
+        self.feed_preview_waveform = None;
+        self.feed_comments.clear();
+        self.feed_live_fft = None;
+        self.queue_artwork_url(track.artwork_url.as_deref());
+        if self.cmd_tx.is_some() {
+            self.send_cmd(BackendCmd::PlayFeedPreview {
+                track_id: track.id,
+                transcoding_url: track.transcoding_url,
+                ext: track.transcoding_ext.unwrap_or_else(|| "mp4".to_owned()),
+                is_hls: track.is_hls,
+                duration_sec: track.duration_sec,
+                start_ratio: start_r,
+                waveform_url: track.waveform_url,
+            });
+        }
+    }
+
+    pub fn toggle_feed_preview(&mut self) {
+        if self.feed_preview_track_id == 0 {
+            let list = self.active_feed_list();
+            if let Some(tr) = list
+                .get(self.feed_cursor.min(list.len().saturating_sub(1)))
+                .cloned()
+            {
+                self.play_feed_snippet(tr);
+            }
+            return;
+        }
+        self.feed_preview_playing = !self.feed_preview_playing;
+        if self.cmd_tx.is_some() {
+            self.send_cmd(BackendCmd::ToggleFeedPreview);
+        }
+    }
+
+    pub fn seek_feed_preview(&mut self, ratio: f32) {
+        let dur = self.feed_preview_dur_sec.max(1.0);
+        let snip_start = self.feed_preview_start_ratio * dur;
+        let snip_end = self.feed_preview_end_ratio * dur;
+        let secs = snip_start + ratio.clamp(0.0, 0.99) * (snip_end - snip_start).max(1.0);
+        self.feed_preview_pos_sec = secs;
+        if self.cmd_tx.is_some() {
+            self.send_cmd(BackendCmd::SeekFeedPreview(secs));
+        }
+    }
+
+    pub fn stop_feed_preview(&mut self) {
+        self.feed_preview_active = false;
+        self.feed_preview_playing = false;
+        self.feed_preview_track_id = 0;
+        self.feed_preview_pos_sec = 0.0;
+        self.feed_preview_waveform = None;
+        self.feed_comments.clear();
+        self.feed_live_fft = None;
+        if self.cmd_tx.is_some() {
+            self.send_cmd(BackendCmd::StopFeedPreview);
+        }
+    }
+
+    pub fn play_feed_full(&mut self, track: UiTrack) {
+        self.stop_feed_preview();
+        self.play_track_obj(track, true);
+    }
+
+    pub fn step_feed(&mut self, delta: isize) {
+        let list = self.active_feed_list();
+        if list.is_empty() {
+            if self.feed_tab == FeedTab::Recommended {
+                self.request_more_feed();
+            }
+            return;
+        }
+        let len = list.len() as isize;
+        let cur_idx = self.feed_cursor.min(list.len() - 1);
+        if delta > 0
+            && self.feed_preview_active
+            && self.feed_preview_pos_sec
+                < (self.feed_preview_end_ratio * self.feed_preview_dur_sec - 2.0)
+        {
+            self.feed_skipped_ids.insert(list[cur_idx].id);
+        }
+        let next = (cur_idx as isize + delta).rem_euclid(len) as usize;
+        if next != cur_idx {
+            self.feed_prev_card = Some(list[cur_idx].clone());
+            self.feed_anim_dir = if delta >= 0 { 1 } else { -1 };
+            self.feed_anim_started_at = self.clock_secs;
+        }
+        self.feed_cursor = next;
+        if self.feed_tab == FeedTab::Recommended && list.len().saturating_sub(next) <= 4 {
+            self.request_more_feed();
+        }
+        let picked = list[next].clone();
+        self.play_feed_snippet(picked);
+    }
+
+    pub fn open_history(&mut self) {
+        self.likes_tab = LikesTab::History;
+        self.navigate(Route::Library);
+    }
+
+    pub fn delete_current_lyrics_cache(&mut self) {
+        let tr = self.current_track();
+        let (track_id, artist, title) = (tr.id, tr.artist.clone(), tr.title.clone());
+        self.lyrics_editing = false;
+        self.lyrics_edit_idx = None;
+        self.lyrics_edit_snapshot = None;
+        self.lyrics_undo_stack.clear();
+        self.lyrics_redo_stack.clear();
+        self.active_lyric_line = None;
+        self.active_lyric_word = None;
+        self.lyrics = LyricsStatus::NotFound;
+        if self.cmd_tx.is_some() {
+            self.send_cmd(BackendCmd::DeleteLyricsCache {
+                track_id,
+                artist,
+                title,
+            });
+        } else {
+            self.push_toast("Кэш .lrc удалён", false);
+        }
+    }
+
+    pub fn start_mix_from_track(&mut self, track_id: u64) {
+        let from_feed = self.route == Route::Feed;
+        if from_feed {
+            self.stop_feed_preview();
+        }
+        let found = self
+            .tracks
+            .iter()
+            .chain(self.recent_tracks.iter())
+            .chain(self.liked_tracks.iter())
+            .chain(self.feed_tracks.iter())
+            .chain(self.feed_rec_tracks.iter())
+            .chain(self.queue.iter())
+            .find(|t| t.id == track_id)
+            .cloned();
+        if from_feed || self.current_track().id != track_id {
+            if let Some(tr) = found {
+                self.play_track_obj(tr, true);
+            } else if from_feed {
+                self.navigate(Route::Track);
+            }
+        }
+        self.wave_active = true;
+        if self.cmd_tx.is_some() {
+            self.send_cmd(BackendCmd::RefreshQueueFromSeed { track_id });
+        }
+        self.push_toast("Микс по треку создан", false);
+    }
+
+    pub fn connect_oauth_from_clipboard(&mut self) {
+        self.auth_error = None;
+        if self.cmd_tx.is_some() {
+            self.send_cmd(BackendCmd::ConnectOAuthFromClipboard);
+        } else {
+            self.push_toast("Вставка из буфера доступна в живом приложении", false);
         }
     }
 
@@ -2274,22 +2864,6 @@ impl State {
             title: tr.title.clone(),
             duration_sec: tr.duration_sec,
         });
-    }
-
-    pub fn toggle_repost_track(&mut self, track_id: u64) {
-        let next = if self.reposted_track_ids.contains(&track_id) {
-            self.reposted_track_ids.remove(&track_id);
-            false
-        } else {
-            self.reposted_track_ids.insert(track_id);
-            true
-        };
-        if self.cmd_tx.is_some() {
-            self.send_cmd(BackendCmd::SetRepost {
-                track_id,
-                reposted: next,
-            });
-        }
     }
 
     pub fn cancel_transcribe(&mut self) {
@@ -2458,18 +3032,25 @@ impl State {
         );
         self.send_cmd(BackendCmd::CopyToClipboard(raw_lrc));
         self.send_cmd(BackendCmd::OpenExternalUrl(url));
+        self.push_toast("Текст .lrc скопирован — открыта форма GitHub", false);
+    }
+
+    pub fn share_track(&mut self, permalink_url: Option<String>, pos_sec: u32) {
+        let Some(base) = permalink_url else {
+            self.push_toast("Ссылка на трек недоступна", true);
+            return;
+        };
+        let url = format!("{base}#t={}", rustcloud_core::format_duration(pos_sec));
+        if self.cmd_tx.is_some() {
+            self.send_cmd(BackendCmd::CopyToClipboard(url));
+        }
+        self.push_toast("Ссылка скопирована", false);
     }
 
     pub fn share_current_track(&mut self) {
         let tr = self.current_track();
-        let Some(base) = tr.permalink_url.clone() else {
-            return;
-        };
         let sec = (tr.duration_sec as f32 * self.progress.clamp(0.0, 1.0)).round() as u32;
-        let url = format!("{base}#t={}", rustcloud_core::format_duration(sec));
-        if self.cmd_tx.is_some() {
-            self.send_cmd(BackendCmd::CopyToClipboard(url));
-        }
+        self.share_track(tr.permalink_url.clone(), sec);
     }
 
     pub fn add_lyric_line_now(&mut self) {
@@ -3076,14 +3657,36 @@ impl State {
             changed = true;
         }
         // Advance ambient background phase ONLY while playing; pausing freezes the exact frame.
-        if (self.route == Route::Track || self.karaoke_open) && self.playing && animate_ui {
+        let bg_playing = ((self.route == Route::Track || self.karaoke_open) && self.playing)
+            || (self.route == Route::Feed && self.feed_preview_playing);
+        if bg_playing && animate_ui {
             self.hero_bg_phase_secs += dt;
+            changed = true;
+        }
+        if animate_ui
+            && ((self.route == Route::Onboarding
+                && self.onboarding_step == 1
+                && self.waveform == WaveformStyle::Fft)
+                || (self.route == Route::Trends && self.trends_loading))
+        {
             changed = true;
         }
         if self.tick_live_comment(now_secs) {
             changed = true;
         }
         if self.tick_lyrics() {
+            changed = true;
+        }
+        if self.tick_toasts(now_secs) {
+            changed = true;
+        }
+        if !self.toasts.is_empty() && animate_ui {
+            changed = true;
+        }
+        if self.route == Route::Feed && self.feed_prev_card.is_some() {
+            if (now_secs - self.feed_anim_started_at) >= 0.34 {
+                self.feed_prev_card = None;
+            }
             changed = true;
         }
         if self.cmd_tx.is_some() {
@@ -3106,9 +3709,9 @@ impl State {
             changed = true;
         }
 
-        // Load thumbnails IN THE BACKGROUND while Boot Reveal plays (<=2/frame during boot, <=4/frame after)
-        // so Home opens with covers already ready and zero frame stutter.
-        let art_budget = if self.boot_done { 4usize } else { 2usize };
+        // Load thumbnails IN THE BACKGROUND while Boot Reveal plays (<=2/frame during boot, <=12/frame after)
+        // so Home/Trends covers appear promptly and never stall behind `deferred_events`.
+        let art_budget = if self.boot_done { 12usize } else { 2usize };
         let mut events = Vec::new();
         let mut deferred = Vec::new();
         let mut art_count = 0usize;
@@ -3145,6 +3748,9 @@ impl State {
                 }
             }
         }
+        if !self.deferred_events.is_empty() {
+            changed = true;
+        }
         changed
     }
     pub fn toggle_follow_artist(&mut self, user_id: u64) {
@@ -3170,8 +3776,42 @@ impl State {
         }
     }
 
+    /// Launches the standalone WebView2 login window directly (without popping `auth_modal` first).
+    pub fn start_webview_signin_direct(&mut self) {
+        if self.debug_simulate_no_auth_exe {
+            self.auth_modal_open = true;
+            self.auth_step = 1;
+            self.auth_error = Some(
+                "Симуляция: rustcloud-auth.exe отсутствует. Докачка из GitHub Release.".to_owned(),
+            );
+            self.push_toast("Окно входа не найдено (симуляция)", true);
+            return;
+        }
+        self.auth_error = None;
+        if self.cmd_tx.is_some() {
+            self.send_cmd(BackendCmd::StartWebViewLogin);
+        }
+    }
+
+    /// Plays/pauses the first available track right inside Onboarding Step 2 so FFT reacts to real music.
+    pub fn toggle_onboarding_preview(&mut self) {
+        if self.playing && self.cmd_tx.is_some() {
+            self.toggle_playing();
+        } else if let Some(first) = self.tracks.first().cloned() {
+            self.play_track_obj(first, false);
+        }
+    }
+
     pub fn open_browser_signin(&mut self) {
         self.auth_modal_open = true;
+        self.auth_step = 0;
+        if self.debug_simulate_no_auth_exe {
+            self.auth_error = Some(
+                "Симуляция: rustcloud-auth.exe отсутствует. Докачка из GitHub Release.".to_owned(),
+            );
+            self.push_toast("Окно входа не найдено (симуляция)", true);
+            return;
+        }
         self.auth_error = None;
         if self.cmd_tx.is_some() {
             self.send_cmd(BackendCmd::StartWebViewLogin);
@@ -3298,9 +3938,36 @@ pub fn apply_key(s: &mut State, ev: &KeyEvent) -> bool {
             s.palette_open = !s.palette_open;
             true
         }
+        Key::Up
+            if s.route == Route::Feed
+                && !s.palette_open
+                && !s.auth_modal_open
+                && !s.karaoke_open =>
+        {
+            s.step_feed(-1);
+            true
+        }
+        Key::Down
+            if s.route == Route::Feed
+                && !s.palette_open
+                && !s.auth_modal_open
+                && !s.karaoke_open =>
+        {
+            s.step_feed(1);
+            true
+        }
         Key::Left if !s.palette_open && !s.auth_modal_open && s.route != Route::Onboarding => {
             if ev.mods.ctrl || ev.mods.cmd {
-                s.step_track(-1);
+                if s.route == Route::Feed && !s.karaoke_open {
+                    s.step_feed(-1);
+                } else {
+                    s.step_track(-1);
+                }
+            } else if s.route == Route::Feed && !s.karaoke_open {
+                let dur = s.feed_preview_dur_sec.max(1.0);
+                let lo = s.feed_preview_start_ratio * dur;
+                let len = ((s.feed_preview_end_ratio - s.feed_preview_start_ratio) * dur).max(1.0);
+                s.seek_feed_preview(((s.feed_preview_pos_sec - 3.0 - lo) / len).clamp(0.0, 0.99));
             } else {
                 let dur = s.current_track().duration_sec.max(1) as f32;
                 s.seek_to((s.progress - 5.0 / dur).clamp(0.0, 1.0));
@@ -3309,7 +3976,16 @@ pub fn apply_key(s: &mut State, ev: &KeyEvent) -> bool {
         }
         Key::Right if !s.palette_open && !s.auth_modal_open && s.route != Route::Onboarding => {
             if ev.mods.ctrl || ev.mods.cmd {
-                s.step_track(1);
+                if s.route == Route::Feed && !s.karaoke_open {
+                    s.step_feed(1);
+                } else {
+                    s.step_track(1);
+                }
+            } else if s.route == Route::Feed && !s.karaoke_open {
+                let dur = s.feed_preview_dur_sec.max(1.0);
+                let lo = s.feed_preview_start_ratio * dur;
+                let len = ((s.feed_preview_end_ratio - s.feed_preview_start_ratio) * dur).max(1.0);
+                s.seek_feed_preview(((s.feed_preview_pos_sec + 3.0 - lo) / len).clamp(0.0, 0.99));
             } else {
                 let dur = s.current_track().duration_sec.max(1) as f32;
                 s.seek_to((s.progress + 5.0 / dur).clamp(0.0, 1.0));
@@ -3348,7 +4024,11 @@ pub fn apply_key(s: &mut State, ev: &KeyEvent) -> bool {
                 && ev.mods == Mods::default()
                 && s.route != Route::Onboarding =>
         {
-            s.toggle_playing();
+            if s.route == Route::Feed && !s.karaoke_open {
+                s.toggle_feed_preview();
+            } else {
+                s.toggle_playing();
+            }
             true
         }
         _ => false,
@@ -3922,15 +4602,6 @@ mod tests {
     }
 
     #[test]
-    fn toggle_repost_updates_set() {
-        let mut s = State::default();
-        s.toggle_repost_track(42);
-        assert!(s.reposted_track_ids.contains(&42));
-        s.toggle_repost_track(42);
-        assert!(!s.reposted_track_ids.contains(&42));
-    }
-
-    #[test]
     fn lrc_undo_redo_and_cancel_restore_snapshot() {
         let mut s = State::default();
         s.tracks[s.active_track].duration_sec = 60;
@@ -4064,5 +4735,178 @@ mod tests {
         s.queue[0].duration_sec = 200;
         s.start_active_queue_track(false);
         assert_eq!(s.pending_resume_seek, None);
+    }
+
+    #[test]
+    fn onboarding_state_triggers_once_and_complete_persists() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = State {
+            cmd_tx: Some(tx),
+            ..Default::default()
+        };
+        assert_eq!(s.route, Route::Home);
+        s.apply_event(BackendEvent::OnboardingState(false));
+        assert_eq!(s.route, Route::Onboarding);
+        assert!(s.onboarding_checked);
+        s.complete_onboarding();
+        assert_eq!(s.route, Route::Home);
+        assert!(matches!(rx.try_recv(), Ok(BackendCmd::CompleteOnboarding)));
+        // Re-receiving stale false never kicks the user back to onboarding.
+        s.apply_event(BackendEvent::OnboardingState(false));
+        assert_eq!(s.route, Route::Home);
+    }
+
+    #[test]
+    fn followings_merge_without_losing_local_follows() {
+        let mut s = State::default();
+        s.followed_artist_ids.insert(101);
+        s.apply_event(BackendEvent::FollowingsLoaded(vec![202, 303]));
+        assert!(s.followed_artist_ids.contains(&101));
+        assert!(s.followed_artist_ids.contains(&202));
+        assert!(s.followed_artist_ids.contains(&303));
+    }
+
+    #[test]
+    fn toasts_cap_at_four_and_expire() {
+        let mut s = State {
+            clock_secs: 10.0,
+            ..Default::default()
+        };
+        for i in 0..6 {
+            s.push_toast(format!("msg-{i}"), false);
+        }
+        assert_eq!(s.toasts.len(), 4);
+        assert_eq!(s.toasts[0].message, "msg-2");
+        assert!(!s.tick_toasts(12.0));
+        assert!(s.tick_toasts(14.0));
+        assert!(s.toasts.is_empty());
+    }
+
+    #[test]
+    fn genre_switch_sets_and_clears_trends_loading() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut s = State {
+            cmd_tx: Some(tx),
+            ..Default::default()
+        };
+        s.set_genre(Genre::Electronic);
+        assert!(s.trends_loading);
+        s.apply_event(BackendEvent::TrendingLoaded {
+            req_id: s.trending_req_id,
+            genre: Genre::Electronic,
+            tracks: Vec::new(),
+        });
+        assert!(!s.trends_loading);
+    }
+
+    #[test]
+    fn feed_snippet_window_uses_middle_25s_for_long_tracks() {
+        let (s0, e0) = State::feed_snippet_window(20);
+        assert_eq!((s0, e0), (0.0, 1.0));
+        let (s1, e1) = State::feed_snippet_window(200);
+        assert!((s1 - 0.45).abs() < 0.001);
+        assert!((e1 - 0.575).abs() < 0.001);
+    }
+
+    #[test]
+    fn feed_more_loaded_dedupes_filters_disliked_and_diversifies() {
+        let mk = |id: u64, artist: &str, artist_id: u64| UiTrack {
+            id,
+            title: format!("t{id}"),
+            artist: artist.to_owned(),
+            artist_id: Some(artist_id),
+            genre: Genre::Electronic,
+            ..demo_ui_tracks()[0].clone()
+        };
+        let mut s = State::default();
+        s.disliked_ids.insert(5);
+        s.apply_event(BackendEvent::FeedMoreLoaded {
+            req_id: s.feed_rec_req_id,
+            tracks: vec![
+                mk(1, "Alpha", 10),
+                mk(2, "Alpha", 10),
+                mk(3, "Alpha", 10),
+                mk(4, "Beta", 20),
+                mk(5, "Bad", 30),
+                mk(1, "Alpha", 10), // dup
+            ],
+        });
+        assert_eq!(s.feed_rec_tracks.len(), 4);
+        assert!(!s.feed_rec_tracks.iter().any(|t| t.id == 5));
+        let artists: Vec<&str> = s
+            .feed_rec_tracks
+            .iter()
+            .map(|t| t.artist.as_str())
+            .collect();
+        assert_ne!(artists[0..3], ["Alpha", "Alpha", "Alpha"]);
+    }
+
+    #[test]
+    fn feed_preview_is_isolated_from_main_track_and_stops_on_leave() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut s = State {
+            cmd_tx: Some(tx),
+            ..Default::default()
+        };
+        let main_id = s.current_track().id;
+        let mut preview = demo_ui_tracks()[0].clone();
+        preview.id = 888_777;
+        preview.duration_sec = 180;
+        s.route = Route::Feed;
+        s.play_feed_snippet(preview);
+        assert!(s.feed_preview_active);
+        assert_eq!(s.feed_preview_track_id, 888_777);
+        assert_eq!(s.current_track().id, main_id);
+        s.navigate(Route::Home);
+        assert!(!s.feed_preview_active);
+        assert_eq!(s.feed_preview_track_id, 0);
+        assert_eq!(s.current_track().id, main_id);
+    }
+
+    #[test]
+    fn toggle_like_and_mix_work_on_feed_rec_tracks() {
+        let mut s = State::default();
+        let tr = UiTrack {
+            id: 777_666,
+            title: "Feed Rec".to_owned(),
+            liked: false,
+            duration_sec: 200,
+            ..demo_ui_tracks()[0].clone()
+        };
+        s.feed_rec_tracks.push(tr.clone());
+        s.route = Route::Feed;
+        s.play_feed_snippet(tr);
+        s.toggle_like_id(777_666);
+        assert!(s.feed_rec_tracks[0].liked);
+
+        s.seek_feed_preview(0.5);
+        assert!((s.feed_preview_pos_sec - (0.45 * 200.0 + 12.5)).abs() < 0.2);
+
+        s.start_mix_from_track(777_666);
+        assert_eq!(s.route, Route::Track);
+        assert!(!s.feed_preview_active);
+        assert_eq!(s.current_track().id, 777_666);
+        assert!(s.wave_active);
+    }
+
+    #[test]
+    fn unlike_local_and_offline_changed_sync_all_lists() {
+        let mut s = State::default();
+        let mut tr = demo_ui_tracks()[0].clone();
+        tr.id = 999_111;
+        tr.liked = true;
+        tr.offline = false;
+        s.local_liked_tracks.push(tr.clone());
+        s.queue.push(tr.clone());
+        s.auth_user = Some("tester".to_owned());
+
+        s.toggle_like_id(999_111);
+        assert!(s.local_liked_tracks.is_empty());
+
+        s.apply_event(BackendEvent::OfflineChanged {
+            track_id: 999_111,
+            offline: true,
+        });
+        assert!(s.queue.iter().find(|t| t.id == 999_111).unwrap().offline);
     }
 }

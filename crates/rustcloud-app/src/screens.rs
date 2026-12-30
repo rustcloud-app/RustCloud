@@ -8,8 +8,8 @@ use rune::{
 use rustcloud_api::is_soundcloud_url;
 use rustcloud_audio::EqPreset;
 use rustcloud_core::{
-    ArtistTab, DEMO_FEED, DEMO_MIXES, DEMO_PLAYLISTS, Genre, HeroBgEffect, LyricLine, Route,
-    StreamCodec, WaveMood, WaveformStyle, format_duration,
+    ArtistTab, DEMO_MIXES, DEMO_PLAYLISTS, Genre, HeroBgEffect, LyricLine, Route, StreamCodec,
+    WaveMood, WaveformStyle, format_duration,
 };
 use rustcloud_theme::{BuiltinTheme, Palette, radius};
 
@@ -19,8 +19,9 @@ use crate::backend::{
 };
 use crate::icons;
 use crate::state::{
-    LikesTab, SettingsSection, State, compute_marquee_offset, format_bytes_ru, greeting_text,
-    magnetic_eq_gain, magnetic_retention_idx, magnetic_storage_limit_gb, retention_label,
+    FeedTab, LikesTab, SettingsSection, State, compute_marquee_offset, format_bytes_ru,
+    greeting_text, magnetic_eq_gain, magnetic_retention_idx, magnetic_storage_limit_gb,
+    retention_label,
 };
 use crate::style::{hex, hex_alpha, rgba, ty};
 use crate::widgets::{
@@ -28,6 +29,20 @@ use crate::widgets::{
     icon_btn_tx, mini_waveform, mix_cover, pill_btn, quick_pick_tile, segmented, tactile_switch,
     track_art, track_row, waveform_scrubber,
 };
+
+fn map_fft_bars(bands: &[f32], bars_count: usize) -> Vec<f32> {
+    let n = bands.len();
+    (0..bars_count)
+        .map(|i| {
+            let pos = (i as f32 / bars_count.saturating_sub(1).max(1) as f32) * (n - 1) as f32;
+            let lo = pos.floor() as usize;
+            let hi = (lo + 1).min(n - 1);
+            let frac = pos - lo as f32;
+            let v = bands[lo] * (1.0 - frac) + bands[hi] * frac;
+            (0.14 + v * 0.86).clamp(0.14, 1.0)
+        })
+        .collect()
+}
 
 /// Returns waveform bars for the active track. In `FFT` mode, maps live spectrum bands
 /// directly from bass (left) through mids to treble (right).
@@ -37,18 +52,7 @@ pub(crate) fn active_wave_bars(s: &State, seed: u32, bars_count: usize) -> Optio
         && !s.auto_eco
         && let Some(ref bands) = s.live_fft
     {
-        let n = bands.len();
-        let spectrum = (0..bars_count)
-            .map(|i| {
-                let pos = (i as f32 / bars_count.saturating_sub(1).max(1) as f32) * (n - 1) as f32;
-                let lo = pos.floor() as usize;
-                let hi = (lo + 1).min(n - 1);
-                let frac = pos - lo as f32;
-                let v = bands[lo] * (1.0 - frac) + bands[hi] * frac;
-                (0.14 + v * 0.86).clamp(0.14, 1.0)
-            })
-            .collect();
-        return Some(spectrum);
+        return Some(map_fft_bars(bands, bars_count));
     }
     s.active_waveform.clone()
 }
@@ -97,6 +101,13 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         body_row = body_row.child(karaoke_overlay(s, p));
     }
 
+    // Single shared Player Dock hoisted above both `canvas` and `karaoke_overlay` so toggling
+    // karaoke smoothly morphs its width/position instead of unmounting and recreating it.
+    // Hidden in Feed so the isolated preview stage never competes with the main track dock.
+    if s.route != Route::Feed || s.karaoke_open {
+        body_row = body_row.child(player_dock(s, p));
+    }
+
     if s.update_modal_open && s.update_info.is_some() {
         body_row = body_row.child(update_modal(s, p));
     }
@@ -131,7 +142,7 @@ fn window_bar(p: Palette) -> El {
         .w_full()
         .h(36.0)
         .pl(14.0)
-        .pr(8.0)
+        .pr(4.0)
         .justify_between()
         .center_y()
         .window_drag()
@@ -251,6 +262,7 @@ fn boot_overlay(s: &State, p: Palette) -> El {
 }
 
 fn onboarding_screen(s: &State, p: Palette) -> El {
+    let step = s.onboarding_step.min(2);
     let theme_idx = usize::from(!s.theme.is_dark());
     let wave_idx = match s.waveform {
         WaveformStyle::Pulse => 0,
@@ -258,249 +270,523 @@ fn onboarding_screen(s: &State, p: Palette) -> El {
         WaveformStyle::Line => 2,
     };
 
+    let mut dots = row().gap(6.0).center_y();
+    for d in 0..3u8 {
+        dots = dots.child(
+            el().w(if d == step { 18.0 } else { 8.0 })
+                .h(5.0)
+                .radius(2.5)
+                .motion(motion::SNAPPY)
+                .fill(rgba(if d == step { p.accent } else { p.bg_active }))
+                .a11y_hidden(),
+        );
+    }
+
+    let step_body = match step {
+        0 => {
+            let preview_tile = |key: &'static str,
+                                label: &'static str,
+                                is_dark: bool,
+                                active: bool| {
+                let bg = if is_dark {
+                    hex(0x0D0D0D)
+                } else {
+                    hex(0xF2F2F1)
+                };
+                let bar = if is_dark { hex(0x181818) } else { Color::WHITE };
+                let dock = if is_dark { hex(0x242424) } else { Color::WHITE };
+                let bcol = if active {
+                    rgba(p.accent)
+                } else {
+                    rgba(p.line_strong)
+                };
+                let bw = if active { 1.5 } else { 0.7 };
+                col()
+                    .key(key)
+                    .role("button")
+                    .label(label)
+                    .checked(active)
+                    .focusable(true)
+                    .grow(1.0)
+                    .gap(10.0)
+                    .center()
+                    .on_press(move |s: &mut State| {
+                        s.set_theme(if is_dark {
+                            BuiltinTheme::SoundCloudDark
+                        } else {
+                            BuiltinTheme::SoundCloudLight
+                        });
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .h(140.0)
+                            .padding(12.0)
+                            .gap(10.0)
+                            .radius(10.0)
+                            .fill(bg)
+                            .border(bw, bcol)
+                            .child(el().w(44.0).h_full().radius(5.0).fill(bar))
+                            .child(
+                                col().grow(1.0).h_full().justify_end().child(
+                                    row()
+                                        .w_full()
+                                        .h(24.0)
+                                        .px(6.0)
+                                        .center_y()
+                                        .radius(5.0)
+                                        .fill(dock)
+                                        .child(
+                                            el().size(11.0, 11.0).radius(5.5).fill(rgba(p.accent)),
+                                        ),
+                                ),
+                            ),
+                    )
+                    .child(
+                        text(label)
+                            .font(if active { ty::UI_MEDIUM } else { ty::UI })
+                            .color(rgba(if active { p.text_1 } else { p.text_2 })),
+                    )
+            };
+            col()
+                .w_full()
+                .gap(20.0)
+                .child(
+                    col()
+                        .gap(6.0)
+                        .child(
+                            text("Выберите тему")
+                                .font(ty::HERO_TITLE)
+                                .color(rgba(p.text_1)),
+                        )
+                        .child(
+                            text("Тёмная меньше утомляет ночью, светлая хорошо читается днём.")
+                                .font(ty::BODY)
+                                .color(rgba(p.text_2))
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(14.0)
+                        .child(preview_tile(
+                            "onb-theme-dark",
+                            "Тёмная",
+                            true,
+                            theme_idx == 0,
+                        ))
+                        .child(preview_tile(
+                            "onb-theme-light",
+                            "Светлая",
+                            false,
+                            theme_idx == 1,
+                        )),
+                )
+                .child(
+                    el().key("onb-next-1")
+                        .role("button")
+                        .label("Далее")
+                        .focusable(true)
+                        .w_full()
+                        .h(44.0)
+                        .radius(10.0)
+                        .fill(rgba(p.accent))
+                        .hover(rgba(p.accent_hover))
+                        .center()
+                        .on_press(|s: &mut State| s.onboarding_step = 1)
+                        .child(
+                            text("Далее")
+                                .font(ty::UI_SEMIBOLD)
+                                .color(rgba(p.accent_ink))
+                                .a11y_hidden(),
+                        ),
+                )
+        }
+        1 => col()
+            .w_full()
+            .gap(18.0)
+            .child(
+                col()
+                    .gap(6.0)
+                    .child(
+                        text("Звук и волна")
+                            .font(ty::HERO_TITLE)
+                            .color(rgba(p.text_1)),
+                    )
+                    .child(
+                        text("Живая шкала в плеере и режим экономии в фоне.")
+                            .font(ty::BODY)
+                            .color(rgba(p.text_2))
+                            .w_full()
+                            .wrap(),
+                    ),
+            )
+            .child(
+                el().w_full()
+                    .h(94.0)
+                    .px(18.0)
+                    .center_y()
+                    .radius(10.0)
+                    .fill(rgba(p.bg_elevated))
+                    .border(0.5, rgba(p.line_subtle))
+                    .child({
+                        let demo_fft: Option<Vec<f32>> =
+                            (s.waveform == WaveformStyle::Fft).then(|| {
+                                if let Some(ref live) = s.live_fft {
+                                    let n = live.len();
+                                    (0..52usize)
+                                        .map(|i| {
+                                            let pos = (i as f32 / 51.0) * (n - 1) as f32;
+                                            let lo = pos.floor() as usize;
+                                            let hi = (lo + 1).min(n - 1);
+                                            let frac = pos - lo as f32;
+                                            (live[lo] * (1.0 - frac) + live[hi] * frac)
+                                                .clamp(0.14, 1.0)
+                                        })
+                                        .collect()
+                                } else {
+                                    // Smooth harmonic envelope (zero erratic flicker).
+                                    let phase = if s.auto_eco {
+                                        0.9
+                                    } else {
+                                        s.clock_secs as f32 * 1.45
+                                    };
+                                    (0..52usize)
+                                        .map(|i| {
+                                            let t = i as f32 / 51.0;
+                                            let tilt = (1.0 - t * 0.52).powf(0.9);
+                                            let a = 0.5 + 0.5 * (t * 6.5 - phase).sin();
+                                            let b = 0.5 + 0.5 * (t * 13.0 + phase * 0.7).cos();
+                                            ((0.20 + a * 0.44 + b * 0.24) * tilt).clamp(0.14, 0.96)
+                                        })
+                                        .collect()
+                                }
+                            });
+                        waveform_scrubber(
+                            p,
+                            WaveSpec {
+                                key: "onb-wave-preview",
+                                bars_count: 52,
+                                bar_w: 3.0,
+                                fixed_gap: None,
+                                seed: 101,
+                                custom_bars: demo_fft.as_deref(),
+                                height: 52.0,
+                                progress: 0.56,
+                                style: s.waveform,
+                                comments: &[],
+                                duration_sec: 180,
+                                interactive: false,
+                            },
+                        )
+                    }),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(segmented(
+                        p,
+                        "onb-wave",
+                        &["Пульс", "FFT", "Линия"],
+                        wave_idx,
+                        82.0,
+                        |s, i| s.set_waveform(WaveformStyle::ALL[i.min(2)]),
+                    ))
+                    .child(pill_btn(
+                        p,
+                        "onb-preview-play",
+                        if s.playing && s.cmd_tx.is_some() {
+                            "Пауза"
+                        } else {
+                            "Пример"
+                        },
+                        false,
+                        30.0,
+                        |s| s.toggle_onboarding_preview(),
+                    )),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .px(14.0)
+                    .py(12.0)
+                    .justify_between()
+                    .center_y()
+                    .radius(10.0)
+                    .fill(rgba(p.bg_elevated))
+                    .border(0.5, rgba(p.line_subtle))
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .child(
+                                text("Eco-режим в трее")
+                                    .font(ty::UI_MEDIUM)
+                                    .color(rgba(p.text_1)),
+                            )
+                            .child(
+                                text("Останавливать анимации в фоне")
+                                    .font(ty::MICRO)
+                                    .color(rgba(p.text_3)),
+                            ),
+                    )
+                    .child(tactile_switch(
+                        p,
+                        "onb-eco",
+                        "Eco-режим в трее",
+                        s.eco_background,
+                        |s| s.set_eco(!s.eco_background),
+                    )),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .child(pill_btn(p, "onb-back-2", "Назад", false, 44.0, |s| {
+                        s.onboarding_step = 0;
+                    }))
+                    .child(
+                        el().key("onb-next-2")
+                            .role("button")
+                            .label("Далее")
+                            .focusable(true)
+                            .grow(1.0)
+                            .h(44.0)
+                            .radius(10.0)
+                            .fill(rgba(p.accent))
+                            .hover(rgba(p.accent_hover))
+                            .center()
+                            .on_press(|s: &mut State| s.onboarding_step = 2)
+                            .child(
+                                text("Далее")
+                                    .font(ty::UI_SEMIBOLD)
+                                    .color(rgba(p.accent_ink))
+                                    .a11y_hidden(),
+                            ),
+                    ),
+            ),
+        _ => {
+            let mut perks = col()
+                .w_full()
+                .padding(14.0)
+                .gap(10.0)
+                .radius(10.0)
+                .fill(rgba(p.bg_elevated))
+                .border(0.5, rgba(p.line_subtle));
+            for line in [
+                "Лайки и подписки синхронизируются с SoundCloud",
+                "Персональная Волна и свежие треки из Ленты",
+                "Токен хранится только в OS Keyring Windows",
+            ] {
+                perks = perks.child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(rgba(p.accent)))
+                        .child(
+                            text(line)
+                                .font(ty::CAPTION)
+                                .color(rgba(p.text_1))
+                                .grow(1.0)
+                                .wrap(),
+                        ),
+                );
+            }
+            col()
+                .w_full()
+                .gap(16.0)
+                .child(
+                    col()
+                        .gap(6.0)
+                        .child(
+                            text("Подключите аккаунт")
+                                .font(ty::HERO_TITLE)
+                                .color(rgba(p.text_1)),
+                        )
+                        .child(
+                            text("Для лайков, подписок и личной ленты. Можно пропустить.")
+                                .font(ty::BODY)
+                                .color(rgba(p.text_2))
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(perks)
+                .child(
+                    el().key("onb-connect")
+                        .role("button")
+                        .label("Войти через SoundCloud")
+                        .focusable(true)
+                        .w_full()
+                        .h(44.0)
+                        .radius(10.0)
+                        .fill(rgba(p.accent))
+                        .hover(rgba(p.accent_hover))
+                        .center()
+                        .on_press(|s: &mut State| {
+                            s.complete_onboarding();
+                            s.start_webview_signin_direct();
+                        })
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    icon(&icons::GLOBE, 15.0)
+                                        .color(rgba(p.accent_ink))
+                                        .a11y_hidden(),
+                                )
+                                .child(
+                                    text("Войти через SoundCloud")
+                                        .font(ty::UI_SEMIBOLD)
+                                        .color(rgba(p.accent_ink))
+                                        .a11y_hidden(),
+                                ),
+                        ),
+                )
+                .child(
+                    el().key("onb-guest")
+                        .role("button")
+                        .label("Продолжить как гость")
+                        .focusable(true)
+                        .w_full()
+                        .h(38.0)
+                        .radius(8.0)
+                        .fill(rgba(p.bg_elevated))
+                        .border(0.5, rgba(p.line_subtle))
+                        .hover(rgba(p.bg_hover))
+                        .center()
+                        .on_press(|s: &mut State| s.complete_onboarding())
+                        .child(
+                            text("Продолжить как гость")
+                                .font(ty::CAPTION_MEDIUM)
+                                .color(rgba(p.text_2))
+                                .a11y_hidden(),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .center_y()
+                        .child(pill_btn(p, "onb-back-3", "Назад", false, 36.0, |s| {
+                            s.onboarding_step = 1;
+                        }))
+                        .child(
+                            text("Тренды и Поиск доступны без входа")
+                                .font(ty::MICRO)
+                                .color(rgba(p.text_3))
+                                .grow(1.0)
+                                .wrap(),
+                        ),
+                )
+        }
+    };
+
     col()
         .key("onboarding")
         .w_full()
         .h_full()
         .fill(rgba(p.bg_shell))
-        .padding(20.0)
-        .pointer_buttons([PointerButton::Back, PointerButton::Forward])
-        .on_press(|s: &mut State, tx: &mut Tx| match tx.button() {
-            PointerButton::Back => {
-                s.go_back();
-            }
-            PointerButton::Forward => {
-                s.go_forward();
-            }
-            _ => {}
-        })
+        .child(window_bar(p))
         .child(
             row()
                 .w_full()
-                .h(36.0)
+                .h(44.0)
+                .px(24.0)
                 .justify_between()
                 .center_y()
-                .window_drag()
                 .child(
                     row()
                         .gap(10.0)
                         .center_y()
-                        .child(icon(&icons::LOGO, 34.0).color(rgba(p.accent)).a11y_hidden())
-                        .child(text("RustCloud").font(ty::UI_SEMIBOLD).color(rgba(p.text_1))),
+                        .child(icon(&icons::LOGO, 28.0).color(rgba(p.accent)).a11y_hidden())
+                        .child(
+                            text("RustCloud")
+                                .font(ty::UI_SEMIBOLD)
+                                .color(rgba(p.text_1)),
+                        ),
                 )
                 .child(
-                    row()
-                        .gap(8.0)
+                    el().key("onb-skip")
+                        .role("button")
+                        .label("Пропустить приветствие")
+                        .focusable(true)
+                        .h(28.0)
+                        .px(10.0)
+                        .radius(radius::MD)
+                        .hover(rgba(p.bg_hover))
                         .center_y()
+                        .on_press(|s: &mut State| s.complete_onboarding())
                         .child(
-                            el().key("onb-skip")
-                                .role("button")
-                                .label("Пропустить приветствие")
-                                .focusable(true)
-                                .px(10.0)
-                                .py(6.0)
-                                .radius(radius::MD)
-                                .hover(rgba(p.bg_hover))
-                                .on_press(|s: &mut State| s.navigate(Route::Home))
+                            row()
+                                .gap(5.0)
+                                .center_y()
                                 .child(
-                                    row()
-                                        .gap(5.0)
-                                        .center_y()
-                                        .child(
-                                            text("Пропустить")
-                                                .font(ty::CAPTION_MEDIUM)
-                                                .color(rgba(p.text_2)),
-                                        )
-                                        .child(
-                                            icon(&icons::FORWARD, 13.0)
-                                                .color(rgba(p.text_2))
-                                                .a11y_hidden(),
-                                        ),
+                                    text("Пропустить")
+                                        .font(ty::CAPTION_MEDIUM)
+                                        .color(rgba(p.text_2)),
+                                )
+                                .child(
+                                    icon(&icons::FORWARD, 13.0)
+                                        .color(rgba(p.text_2))
+                                        .a11y_hidden(),
                                 ),
-                        )
-                        .child(window_controls(p)),
+                        ),
                 ),
         )
         .child(
             col()
                 .grow(1.0)
                 .w_full()
+                .px(20.0)
+                .pb(20.0)
                 .center()
-                .gap(24.0)
-                .child(onboarding_logo_stage(p))
+                .gap(22.0)
                 .child(
                     col()
                         .center()
-                        .gap(10.0)
+                        .gap(8.0)
                         .child(
-                            text("SoundCloud, пересобранный на Rust.")
+                            text("Первая настройка")
                                 .font(ty::ONBOARDING_TITLE)
                                 .color(rgba(p.text_1)),
                         )
                         .child(
-                            text("Нативный GPU-интерфейс, без браузерного мусора и с живой волной.")
+                            text("3 коротких шага. Всё можно изменить позже в Настройках.")
                                 .font(ty::BODY)
                                 .color(rgba(p.text_2)),
-                        )
-                        .child(
-                            text("rust  ·  rune wgpu  ·  cpal  ·  os keyring")
-                                .font(ty::MONO_DATA)
-                                .color(rgba(p.text_3)),
                         ),
                 )
                 .child(
-                    row()
-                        .gap(12.0)
-                        .child(pill_btn(
-                            p,
-                            "onb-guest",
-                            "Продолжить как гость",
-                            true,
-                            40.0,
-                            |s| s.navigate(Route::Home),
-                        ))
-                        .child(pill_btn(
-                            p,
-                            "onb-connect",
-                            "Подключить SoundCloud",
-                            false,
-                            40.0,
-                            |s| {
-                                s.navigate(Route::Settings);
-                                s.open_browser_signin();
-                            },
-                        )),
-                )
-                .child(
-                    text("Вход нужен только для Лайков, Ленты и Плейлистов. Сессия хранится в Диспетчере учётных данных Windows.")
-                        .font(ty::CAPTION)
-                        .color(rgba(p.text_3)),
-                )
-                .child(
                     col()
-                        .w(500.0)
-                        .padding(6.0)
-                        .radius(radius::CANVAS)
+                        .key("onb-card")
+                        .w(440.0)
+                        .padding(24.0)
+                        .gap(20.0)
+                        .radius(16.0)
                         .fill(rgba(p.bg_canvas))
-                        .border(0.5, rgba(p.line_strong))
-                        .shadow(8.0, 24.0, rgba(p.shadow_panel))
-                        .child(onb_pref_row(
-                            p,
-                            "Тема оформления",
-                            segmented(p, "onb-theme", &["Тёмная", "Светлая"], theme_idx, 72.0, |s, i| {
-                                s.set_theme(if i == 0 {
-                                    BuiltinTheme::SoundCloudDark
-                                } else {
-                                    BuiltinTheme::SoundCloudLight
-                                });
-                            }),
-                        ))
-                        .child(el().h(0.5).mx(12.0).fill(rgba(p.line_subtle)))
-                        .child(onb_pref_row(
-                            p,
-                            "Визуализатор шкалы",
-                            segmented(
-                                p,
-                                "onb-wave",
-                                &["Пульс", "FFT", "Линия"],
-                                wave_idx,
-                                58.0,
-                                |s, i| {
-                                    s.set_waveform(WaveformStyle::ALL[i.min(2)]);
-                                },
-                            ),
-                        ))
-                        .child(el().h(0.5).mx(12.0).fill(rgba(p.line_subtle)))
-                        .child(onb_pref_row(
-                            p,
-                            "Eco-режим в фоне",
-                            tactile_switch(
-                                p,
-                                "onb-eco",
-                                "Eco-режим в фоне",
-                                s.eco_background,
-                                |s| {
-                                    s.set_eco(!s.eco_background);
-                                },
-                            ),
-                        )),
+                        .border(0.7, rgba(p.line_strong))
+                        .shadow(12.0, 32.0, rgba(p.shadow_panel))
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .center_y()
+                                .child(dots)
+                                .child(
+                                    text(format!("{} / 3", step + 1))
+                                        .font(ty::MONO_MICRO)
+                                        .color(rgba(p.text_3)),
+                                ),
+                        )
+                        .child(step_body),
                 ),
         )
-        .child(
-            row()
-                .w_full()
-                .h(24.0)
-                .center()
-                .child(
-                    text("Всё это можно изменить позже в Настройках · Ctrl K")
-                        .font(ty::CAPTION)
-                        .color(rgba(p.text_3)),
-                ),
-        )
-}
-
-/// Unified continuous waveform running beneath the hero logo with smooth darkening & fade
-/// right where the logo overlaps the center.
-fn onboarding_logo_stage(p: Palette) -> El {
-    let bars = 72usize;
-    let mut wave = row()
-        .w(640.0)
-        .h(78.0)
-        .absolute(0.0, 21.0)
-        .center_y()
-        .justify_between()
-        .a11y_hidden();
-
-    for i in 0..bars {
-        // -1.0 at left edge .. 0.0 center .. +1.0 right edge.
-        let t = (i as f32 / (bars - 1) as f32) * 2.0 - 1.0;
-        let abs_t = t.abs();
-
-        let edge_fade = (1.0 - abs_t * abs_t).clamp(0.0, 1.0).powf(0.85);
-        // Subtle hollowing / dimming under the orange logo so the mark pops cleanly.
-        let center_dim = (abs_t / 0.30).clamp(0.16, 1.0);
-        let smooth_dim = center_dim * center_dim * (3.0 - 2.0 * center_dim);
-
-        let x = i as f32;
-        let organic =
-            0.52 + (x * 0.31).sin() * 0.24 + (x * 0.73).cos() * 0.16 + (x * 0.14).sin() * 0.14;
-        let h = (6.0 + organic.clamp(0.14, 1.0) * 62.0 * edge_fade).max(4.0);
-        let alpha = (edge_fade * (24.0 + smooth_dim * 168.0))
-            .round()
-            .clamp(10.0, 195.0) as u8;
-
-        wave = wave.child(
-            el().w(2.5)
-                .h(h)
-                .radius(1.25)
-                .fill(rgba(p.accent.with_alpha(alpha))),
-        );
-    }
-
-    el().w(640.0).h(120.0).child(wave).child(
-        el().w(188.0)
-            .h(100.0)
-            .absolute(226.0, 10.0)
-            .radius(50.0)
-            .fill(rgba(p.bg_shell.with_alpha(175)))
-            .center()
-            .child(
-                icon(&icons::LOGO, 136.0)
-                    .color(rgba(p.accent))
-                    .a11y_hidden(),
-            ),
-    )
-}
-
-fn onb_pref_row(p: Palette, label: &str, control: El) -> El {
-    row()
-        .w_full()
-        .h(46.0)
-        .px(12.0)
-        .justify_between()
-        .center_y()
-        .child(text(label).font(ty::UI_MEDIUM).color(rgba(p.text_1)))
-        .child(control)
 }
 
 fn sidebar(s: &State, p: Palette) -> El {
@@ -958,7 +1244,14 @@ fn canvas(s: &State, p: Palette) -> El {
             .min_h(0.0)
             .w_full()
             .child(settings_shell(s, p))
-            .child(player_dock(s, p))
+    } else if s.route == Route::Feed {
+        el().grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .px(28.0)
+            .pt(8.0)
+            .pb(24.0)
+            .child(feed_content(s, p))
     } else {
         let body = match s.route {
             Route::Onboarding | Route::Home => home_content(s, p),
@@ -970,24 +1263,20 @@ fn canvas(s: &State, p: Palette) -> El {
             Route::Track => track_content(s, p),
             Route::Settings => unreachable!(),
         };
-        el().grow(1.0)
-            .min_h(0.0)
-            .w_full()
-            .child(
-                col()
-                    .key("viewport")
-                    .w_full()
-                    .h_full()
-                    .scroll(ScrollSpec::default())
-                    .clip_fade(0.0, 0.0, 0.0, 96.0)
-                    .px(28.0)
-                    .pt(8.0)
-                    .pb(118.0)
-                    .gap(26.0)
-                    .motion(motion::SETTLE)
-                    .child(body),
-            )
-            .child(player_dock(s, p))
+        el().grow(1.0).min_h(0.0).w_full().child(
+            col()
+                .key("viewport")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec::default())
+                .clip_fade(0.0, 0.0, 0.0, 96.0)
+                .px(28.0)
+                .pt(8.0)
+                .pb(118.0)
+                .gap(26.0)
+                .motion(motion::SETTLE)
+                .child(body),
+        )
     };
 
     col()
@@ -1006,7 +1295,7 @@ fn canvas(s: &State, p: Palette) -> El {
 
 fn window_controls(p: Palette) -> El {
     row()
-        .gap(2.0)
+        .gap(4.0)
         .center_y()
         .child(
             el().key("win-min")
@@ -1143,7 +1432,57 @@ fn topbar(s: &State, p: Palette) -> El {
                         .child(text("Ctrl K").font(ty::MONO_MICRO).color(rgba(p.text_3))),
                 ),
         )
-        .child(el().w(60.0).a11y_hidden())
+        .child(row().w(280.0).h(34.0).justify_end().center_y().child(
+            if let Some(t) = s.toasts.last() {
+                let age = (s.clock_secs - t.created_at).max(0.0);
+                let rem = (t.expires_at - s.clock_secs).max(0.0);
+                let fade_in = (age / 0.18).clamp(0.0, 1.0) as f32;
+                let fade_out = (rem / 0.24).clamp(0.0, 1.0) as f32;
+                let vis = (fade_in * fade_out).clamp(0.0, 1.0);
+                let ease_in = 1.0 - (1.0 - fade_in).powi(3);
+                let slide_y = (1.0 - ease_in) * -8.0;
+                let a = |base: u8| ((base as f32) * vis).round().clamp(0.0, 255.0) as u8;
+                let fg = if t.is_error {
+                    hex_alpha(0xEF4444, a(255))
+                } else {
+                    rgba(p.status_ok.with_alpha(a(255)))
+                };
+                let glyph = if t.is_error {
+                    &icons::CLOSE
+                } else {
+                    &icons::CHECK
+                };
+                row()
+                    .key("topbar-toast-slot")
+                    .w_full()
+                    .h(34.0)
+                    .absolute(0.0, slide_y)
+                    .justify_end()
+                    .center_y()
+                    .child(
+                        row()
+                            .max_w(272.0)
+                            .h(30.0)
+                            .px(10.0)
+                            .gap(7.0)
+                            .center_y()
+                            .radius(radius::LG)
+                            .fill(rgba(p.bg_dock.with_alpha(a(238))))
+                            .border(0.5, rgba(p.line_subtle.with_alpha(a(36))))
+                            .shadow(0.0, 6.0, hex_alpha(0x000000, a(110)))
+                            .child(icon(glyph, 12.0).color(fg).a11y_hidden())
+                            .child(
+                                text(t.message.clone())
+                                    .font(ty::CAPTION)
+                                    .color(rgba(p.text_1.with_alpha(a(255))))
+                                    .single_line()
+                                    .truncate_fade(),
+                            ),
+                    )
+            } else {
+                el().key("topbar-toast-empty").w(1.0)
+            },
+        ))
 }
 
 fn home_content(s: &State, p: Palette) -> El {
@@ -1493,9 +1832,33 @@ fn home_content(s: &State, p: Palette) -> El {
                                 .color(rgba(p.text_1)),
                         )
                         .child(
-                            text("История прослушиваний")
-                                .font(ty::CAPTION)
-                                .color(rgba(p.text_3)),
+                            el().key("home-history-link")
+                                .role("button")
+                                .label("Открыть историю прослушиваний")
+                                .focusable(true)
+                                .h(24.0)
+                                .px(8.0)
+                                .radius(radius::SM)
+                                .center_y()
+                                .hover(rgba(p.bg_hover))
+                                .on_press(|s: &mut State| s.open_history())
+                                .child(
+                                    row()
+                                        .h_full()
+                                        .gap(4.0)
+                                        .center_y()
+                                        .child(
+                                            text("История прослушиваний")
+                                                .font(ty::CAPTION)
+                                                .color(rgba(p.text_2))
+                                                .a11y_hidden(),
+                                        )
+                                        .child(
+                                            icon(&icons::FORWARD, 11.0)
+                                                .color(rgba(p.text_3))
+                                                .a11y_hidden(),
+                                        ),
+                                ),
                         ),
                 )
                 .child(qp_rows),
@@ -1827,7 +2190,6 @@ fn hero_play_pill(
         .radius(18.0)
         .fill(rgba(p.accent))
         .hover(rgba(p.accent_hover))
-        .shadow(3.0, 12.0, rgba(p.shadow_btn))
         .motion(motion::SNAPPY)
         .on_press(on_press)
         .child(
@@ -2342,24 +2704,106 @@ fn trends_content(s: &State, p: Palette) -> El {
     }
 
     let mut trending_list = col().w_full().gap(2.0);
-    for (idx, tr) in s.tracks.iter().enumerate() {
-        if s.cmd_tx.is_none() && s.genre != Genre::All && tr.genre != s.genre {
-            continue;
+    if s.trends_loading {
+        let pulse = if s.auto_eco {
+            0.0_f32
+        } else {
+            ((s.clock_secs as f32 * 2.8).sin() * 0.5 + 0.5) * 14.0
+        };
+        let sk_a = (18.0 + pulse).round().clamp(14.0, 40.0) as u8;
+        let sk_sub = (12.0 + pulse * 0.6).round().clamp(10.0, 28.0) as u8;
+        let row_h = s.density.row_height();
+        for i in 0..16usize {
+            let tw = 190.0 + ((i * 67) % 180) as f32;
+            let aw = 100.0 + ((i * 41) % 90) as f32;
+            trending_list = trending_list.child(
+                row()
+                    .key(format!("trend-skel-{i}"))
+                    .w_full()
+                    .h(row_h)
+                    .px(10.0)
+                    .gap(12.0)
+                    .center_y()
+                    .radius(radius::MD)
+                    .child(
+                        el().w(22.0)
+                            .h(10.0)
+                            .radius(3.0)
+                            .fill(rgba(p.text_1.with_alpha(sk_sub))),
+                    )
+                    .child(
+                        el().size(28.0, 28.0)
+                            .radius(14.0)
+                            .fill(rgba(p.text_1.with_alpha(sk_sub))),
+                    )
+                    .child(
+                        el().size(36.0, 36.0)
+                            .radius(radius::SM)
+                            .fill(rgba(p.text_1.with_alpha(sk_a))),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .child(
+                                el().w(tw)
+                                    .h(11.0)
+                                    .radius(4.0)
+                                    .fill(rgba(p.text_1.with_alpha(sk_a))),
+                            )
+                            .child(
+                                el().w(aw)
+                                    .h(9.0)
+                                    .radius(3.0)
+                                    .fill(rgba(p.text_1.with_alpha(sk_sub))),
+                            ),
+                    )
+                    .child(
+                        el().w(104.0)
+                            .h(14.0)
+                            .radius(3.0)
+                            .fill(rgba(p.text_1.with_alpha(sk_sub))),
+                    )
+                    .child(
+                        el().w(44.0)
+                            .h(10.0)
+                            .radius(3.0)
+                            .fill(rgba(p.text_1.with_alpha(sk_sub))),
+                    )
+                    .child(
+                        el().size(14.0, 14.0)
+                            .radius(7.0)
+                            .fill(rgba(p.text_1.with_alpha(sk_sub))),
+                    )
+                    .child(
+                        el().w(40.0)
+                            .h(10.0)
+                            .radius(3.0)
+                            .fill(rgba(p.text_1.with_alpha(sk_sub))),
+                    ),
+            );
         }
-        trending_list = trending_list.child(track_row(
-            p,
-            TrackRowSpec {
-                key_prefix: "trend",
-                idx,
-                track: tr,
-                active: s.current_track().id == tr.id,
-                playing: s.playing,
-                liked: s.is_liked(idx),
-                row_h: s.density.row_height(),
-                progress: s.progress,
-                cover: s.artwork_for(tr.artwork_url.as_deref()),
-            },
-        ));
+    } else {
+        for (idx, tr) in s.tracks.iter().enumerate() {
+            if s.cmd_tx.is_none() && s.genre != Genre::All && tr.genre != s.genre {
+                continue;
+            }
+            trending_list = trending_list.child(track_row(
+                p,
+                TrackRowSpec {
+                    key_prefix: "trend",
+                    idx,
+                    track: tr,
+                    active: s.current_track().id == tr.id,
+                    playing: s.playing,
+                    liked: s.is_liked(idx),
+                    row_h: s.density.row_height(),
+                    progress: s.progress,
+                    cover: s.artwork_for(tr.artwork_url.as_deref()),
+                },
+            ));
+        }
     }
 
     col()
@@ -2380,250 +2824,788 @@ fn trends_content(s: &State, p: Palette) -> El {
 }
 
 fn feed_content(s: &State, p: Palette) -> El {
-    let mut list = col().w_full().gap(14.0);
-    if !s.feed_tracks.is_empty() {
-        for (i, tr) in s.feed_tracks.iter().enumerate() {
-            let active = s.current_track().id == tr.id;
-            let tr_clone = tr.clone();
-            list = list.child(
-                col()
-                    .key(format!("feed-live-{i}"))
+    let tab_idx = usize::from(s.feed_tab == FeedTab::Following);
+    let items = s.active_feed_list();
+    let header = row().w_full().justify_between().center_y().child(
+        row()
+            .gap(16.0)
+            .center_y()
+            .child(text("Лента").font(ty::STAGE_TITLE).color(rgba(p.text_1)))
+            .child(segmented(
+                p,
+                "feed-tab-seg",
+                &["Рекомендации", "Подписки"],
+                tab_idx,
+                118.0,
+                |s, i| {
+                    s.set_feed_tab(if i == 0 {
+                        FeedTab::Recommended
+                    } else {
+                        FeedTab::Following
+                    });
+                },
+            )),
+    );
+
+    if items.is_empty() {
+        let is_loading = s.feed_tab == FeedTab::Recommended && s.feed_rec_loading;
+        let msg = if is_loading {
+            "Загружаем рекомендации…"
+        } else if s.feed_tab == FeedTab::Following && s.auth_user.is_none() {
+            "Войдите в SoundCloud, чтобы видеть ленту подписок"
+        } else if s.feed_tab == FeedTab::Recommended {
+            "Лайкните пару треков, чтобы собрать персональную ленту"
+        } else {
+            "В подписках пока нет треков"
+        };
+        let mut empty = col()
+            .key("feed-empty")
+            .w_full()
+            .grow(1.0)
+            .padding(36.0)
+            .gap(14.0)
+            .center()
+            .radius(radius::CANVAS)
+            .fill(rgba(p.bg_elevated))
+            .border(0.5, rgba(p.line_subtle))
+            .child(text(msg).font(ty::UI_MEDIUM).color(rgba(p.text_2)));
+        if !is_loading {
+            empty = empty.child(pill_btn(
+                p,
+                "feed-open-trends",
+                "Открыть тренды",
+                true,
+                34.0,
+                |s| s.navigate(Route::Trends),
+            ));
+        }
+        return col().w_full().h_full().gap(16.0).child(header).child(empty);
+    }
+
+    let idx = s.feed_cursor.min(items.len() - 1);
+    let tr = &items[idx];
+    let tid = tr.id;
+    let is_preview_this = s.feed_preview_track_id == tid;
+    let is_preview_playing = is_preview_this && s.feed_preview_playing;
+    let (snip_start_r, snip_end_r) = State::feed_snippet_window(tr.duration_sec);
+    let preview_dur = if is_preview_this && s.feed_preview_dur_sec > 0.5 {
+        s.feed_preview_dur_sec
+    } else {
+        tr.duration_sec.max(1) as f32
+    };
+    let snip_lo_s = (snip_start_r * preview_dur).clamp(0.0, preview_dur);
+    let snip_hi_s =
+        (snip_end_r * preview_dur).clamp(snip_lo_s + 1.0, preview_dur.max(snip_lo_s + 1.0));
+    let snip_len_s = (snip_hi_s - snip_lo_s).max(1.0);
+    let preview_pos = if is_preview_this {
+        s.feed_preview_pos_sec.clamp(snip_lo_s, snip_hi_s)
+    } else {
+        snip_lo_s
+    };
+    let snip_elapsed_s = (preview_pos - snip_lo_s).clamp(0.0, snip_len_s);
+    let snip_prog = (snip_elapsed_s / snip_len_s).clamp(0.0, 1.0);
+    let liked = tr.liked || s.liked_tracks.iter().any(|t| t.id == tid);
+    let disliked = s.is_disliked(tid);
+    let tr_for_pl = tr.clone();
+    let share_url = tr.permalink_url.clone();
+    let share_sec = preview_pos.round() as u32;
+
+    // Measure live container width and use fixed 2px bar + 2px gap (same math as dock-wave)
+    // so spacing stays razor-uniform at every window size.
+    let feed_bars_count = if s.feed_wave_w > 28.0 {
+        ((s.feed_wave_w - 4.0 + 2.0) / 4.0)
+            .floor()
+            .clamp(24.0, 200.0) as usize
+    } else {
+        118
+    };
+    let custom_wf: Option<Vec<f32>> = if is_preview_this {
+        if s.waveform == WaveformStyle::Fft
+            && !s.auto_eco
+            && let Some(ref bands) = s.feed_live_fft
+        {
+            Some(map_fft_bars(bands, feed_bars_count))
+        } else {
+            s.feed_preview_waveform.as_ref().map(|wf| {
+                let n = wf.len();
+                let lo = ((snip_start_r * n as f32).floor() as usize).min(n.saturating_sub(1));
+                let hi = ((snip_end_r * n as f32).ceil() as usize).clamp(lo + 1, n);
+                wf[lo..hi].to_vec()
+            })
+        }
+    } else {
+        None
+    };
+
+    let avail_h = if s.feed_stage_h > 200.0 {
+        s.feed_stage_h
+    } else {
+        700.0
+    };
+    let stage_h = (avail_h - 4.0).clamp(430.0, 840.0);
+    let fade_band = (stage_h * 0.09).clamp(34.0, 74.0);
+    let card_h = (stage_h - fade_band * 1.65).clamp(356.0, 660.0);
+    let card_w = (card_h * 0.62).clamp(276.0, 408.0);
+    let cover_s = (card_h * 0.34).clamp(112.0, 206.0);
+    let slot_gap = 14.0_f32;
+    let slot_stride = card_h + slot_gap;
+    let center_y = (stage_h - card_h) * 0.5;
+    let build_card_el = |item: &UiTrack, is_current_card: bool, y_off: f32, alpha_mul: f32| -> El {
+        let item_id = item.id;
+        let item_pal = feed_palette_for(s, item.artwork_url.as_deref(), item.art_hex);
+        let playing_here = is_current_card && is_preview_playing;
+        let item_for_full = item.clone();
+        let vis_a = |base: u8| ((base as f32) * alpha_mul.clamp(0.0, 1.0)).round() as u8;
+        let mut c = col()
+            .w(card_w)
+            .h(card_h)
+            .absolute(0.0, y_off)
+            .justify_between()
+            .radius(22.0)
+            .fill(rgba(p.bg_elevated.with_alpha(vis_a(255))))
+            .border(0.7, hex_alpha(item_pal[0], vis_a(120)))
+            .clip_rounded(22.0);
+        for layer in bg_layers_for_palette(s, item_pal, false) {
+            c = c.child(layer);
+        }
+
+        let top_bar = row().w_full().px(20.0).pt(18.0).child(
+            row()
+                .w_full()
+                .h(3.0)
+                .radius(2.0)
+                .fill(hex_alpha(0xFFFFFF, vis_a(48)))
+                .clip_rounded(2.0)
+                .child(
+                    el().h(3.0)
+                        .grow(if is_current_card {
+                            snip_prog.max(0.001)
+                        } else {
+                            0.001
+                        })
+                        .radius(2.0)
+                        .fill(rgba(p.accent.with_alpha(vis_a(255)))),
+                )
+                .child(el().h(3.0).grow(if is_current_card {
+                    (1.0 - snip_prog).max(0.001)
+                } else {
+                    1.0
+                })),
+        );
+
+        let mut cover = el()
+            .key(format!("feed-art-{item_id}"))
+            .role("button")
+            .label(if playing_here {
+                "Пауза отрывка"
+            } else {
+                "Запустить отрывок"
+            })
+            .size(cover_s, cover_s)
+            .radius(16.0)
+            .clip_rounded(16.0)
+            .border(0.6, hex_alpha(0xFFFFFF, vis_a(44)))
+            .on_press(|s: &mut State| s.toggle_feed_preview())
+            .child(track_art(
+                item_pal[0],
+                cover_s,
+                16.0,
+                s.artwork_for(item.artwork_url.as_deref()),
+            ));
+        if is_current_card && !playing_here {
+            cover = cover.child(
+                el().absolute(0.0, 0.0)
                     .w_full()
-                    .padding(18.0)
-                    .gap(14.0)
-                    .radius(radius::CANVAS)
-                    .fill(rgba(p.bg_elevated))
-                    .border(0.5, rgba(p.line_subtle))
+                    .h_full()
+                    .fill(rgba(p.bg_shell.with_alpha(110)))
+                    .center()
+                    .a11y_hidden()
                     .child(
-                        row()
-                            .gap(16.0)
-                            .center_y()
-                            .child(
-                                el().key(format!("feed-art-live-{}", tr.id))
-                                    .child(track_art(
-                                        tr.art_hex,
-                                        72.0,
-                                        radius::LG,
-                                        s.artwork_for(tr.artwork_url.as_deref()),
-                                    )),
-                            )
-                            .child(
-                                col()
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .gap(6.0)
-                                    .child(
-                                        text(tr.title.clone())
-                                            .font(ty::HERO_TITLE)
-                                            .color(rgba(p.text_1))
-                                            .single_line()
-                                            .truncate_fade(),
-                                    )
-                                    .child(
-                                        text(format!("{}  ·  {} просл.", tr.artist, tr.plays))
-                                            .font(ty::MONO_MICRO)
-                                            .color(rgba(p.text_3)),
-                                    ),
-                            )
-                            .child(circle_play_btn(
-                                p,
-                                format!("feed-live-play-{i}"),
-                                active && s.playing,
-                                true,
-                                40.0,
-                                move |s| {
-                                    if s.current_track().id == tr_clone.id {
-                                        s.toggle_playing();
-                                    } else {
-                                        s.play_track_obj(tr_clone.clone(), false);
-                                    }
-                                },
-                            )),
+                        el().size(52.0, 52.0)
+                            .radius(26.0)
+                            .fill(rgba(p.bg_elevated.with_alpha(225)))
+                            .border(0.5, rgba(p.line_strong))
+                            .center()
+                            .child(icon(&icons::PLAY, 18.0).color(rgba(p.text_1))),
                     ),
             );
         }
-    } else if s.cmd_tx.is_some() {
-        list = list.child(
+
+        let wave_el = if is_current_card {
             col()
-                .key("feed-empty")
                 .w_full()
-                .padding(28.0)
-                .gap(12.0)
-                .center()
-                .radius(radius::CANVAS)
-                .fill(rgba(p.bg_elevated))
-                .border(0.5, rgba(p.line_subtle))
+                .gap(6.0)
                 .child(
-                    text(if s.auth_user.is_some() {
-                        "В ленте пока пусто — подпишитесь на артистов в SoundCloud"
-                    } else {
-                        "Войдите в аккаунт SoundCloud, чтобы видеть ленту подписок"
-                    })
-                    .font(ty::UI_MEDIUM)
-                    .color(rgba(p.text_2)),
+                    el().w_full()
+                        .min_w(0.0)
+                        .clip_rounded(0.0)
+                        .on_layout(|s: &mut State, r: [f32; 4]| {
+                            if r[2] > 24.0 && (s.feed_wave_w - r[2]).abs() > 0.5 {
+                                s.feed_wave_w = r[2];
+                            }
+                        })
+                        .child(waveform_scrubber(
+                            p,
+                            WaveSpec {
+                                key: "feed-wave",
+                                bars_count: feed_bars_count,
+                                bar_w: 2.0,
+                                fixed_gap: Some(2.0),
+                                seed: item_id as u32,
+                                custom_bars: custom_wf.as_deref(),
+                                height: 38.0,
+                                progress: snip_prog,
+                                style: s.waveform,
+                                comments: &[],
+                                duration_sec: snip_len_s.round() as u32,
+                                interactive: true,
+                            },
+                        )),
                 )
-                .child(pill_btn(
-                    p,
-                    "feed-open-trends",
-                    "Открыть тренды",
-                    true,
-                    32.0,
-                    |s| s.navigate(Route::Trends),
-                )),
-        );
-    } else {
-        for (i, entry) in DEMO_FEED.iter().enumerate() {
-            if s.tracks.is_empty() {
-                break;
-            }
-            let track_idx = entry.track_index % s.tracks.len();
-            let tr = &s.tracks[track_idx];
-            let active = s.current_track().id == tr.id;
-            let feed_bars = if active {
-                active_wave_bars(s, tr.id as u32, 96)
-            } else {
-                None
-            };
-            list = list.child(
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            text(format_duration(snip_elapsed_s.round() as u32))
+                                .font(ty::MONO_MICRO)
+                                .color(rgba(p.accent)),
+                        )
+                        .child(
+                            text(format_duration(snip_len_s.round() as u32))
+                                .font(ty::MONO_MICRO)
+                                .color(rgba(p.text_2)),
+                        ),
+                )
+        } else {
+            el().h(58.0)
+        };
+
+        let bottom_scrim = col()
+            .w_full()
+            .px(24.0)
+            .pt(20.0)
+            .pb(22.0)
+            .gap(12.0)
+            .fill(hex_alpha(0x0A0A0C, vis_a(218)))
+            .child(
+                row().w_full().child(
+                    el().px(9.0)
+                        .py(3.0)
+                        .radius(5.0)
+                        .fill(rgba(p.accent_soft.with_alpha(vis_a(34))))
+                        .border(0.5, rgba(p.accent.with_alpha(vis_a(110))))
+                        .child(
+                            text(item.genre.label().to_uppercase())
+                                .font(ty::MONO_MICRO)
+                                .color(rgba(p.accent.with_alpha(vis_a(255)))),
+                        ),
+                ),
+            )
+            .child(
                 col()
-                    .key(format!("feed-{i}"))
                     .w_full()
-                    .padding(18.0)
-                    .gap(14.0)
-                    .radius(radius::CANVAS)
-                    .fill(rgba(p.bg_elevated))
-                    .border(0.5, rgba(p.line_subtle))
+                    .gap(4.0)
                     .child(
-                        row()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                el().size(24.0, 24.0)
-                                    .radius(12.0)
-                                    .fill(hex(tr.art_hex))
-                                    .center()
-                                    .child(
-                                        text(
-                                            entry
-                                                .who
-                                                .chars()
-                                                .next()
-                                                .map(|c| c.to_uppercase().to_string())
-                                                .unwrap_or_else(|| "?".to_owned()),
-                                        )
-                                        .font(ty::MONO_MICRO)
-                                        .color(Color::WHITE),
-                                    ),
-                            )
-                            .child(text(entry.who).font(ty::UI_MEDIUM).color(rgba(p.text_1)))
-                            .child(text(entry.action).font(ty::CAPTION).color(rgba(p.text_3))),
+                        text(item.title.clone())
+                            .font(ty::STAGE_TITLE)
+                            .color(rgba(p.text_1.with_alpha(vis_a(255))))
+                            .single_line()
+                            .truncate_fade(),
                     )
                     .child(
-                        row()
-                            .gap(16.0)
-                            .center_y()
+                        text(format!(
+                            "{} · {} просл. · {} лайков",
+                            item.artist, item.plays, item.likes
+                        ))
+                        .font(ty::CAPTION)
+                        .color(rgba(p.text_2.with_alpha(vis_a(255))))
+                        .single_line()
+                        .truncate_fade(),
+                    ),
+            )
+            .child(wave_el)
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .center_y()
+                    .child(
+                        el().key("feed-preview-toggle")
+                            .role("button")
+                            .label(if playing_here {
+                                "Пауза"
+                            } else {
+                                "Играть отрывок"
+                            })
+                            .size(40.0, 40.0)
+                            .min_w(40.0)
+                            .radius(20.0)
+                            .fill(rgba(p.bg_elevated))
+                            .border(0.5, rgba(p.line_strong))
+                            .hover(rgba(p.bg_hover))
+                            .center()
+                            .on_press(|s: &mut State| s.toggle_feed_preview())
                             .child(
-                                el().key(format!("feed-art-live-{}", tr.id))
-                                    .child(track_art(
-                                        tr.art_hex,
-                                        72.0,
-                                        radius::LG,
-                                        s.artwork_for(tr.artwork_url.as_deref()),
-                                    )),
-                            )
+                                icon(
+                                    if playing_here {
+                                        &icons::PAUSE
+                                    } else {
+                                        &icons::PLAY
+                                    },
+                                    15.0,
+                                )
+                                .color(rgba(p.text_1))
+                                .a11y_hidden(),
+                            ),
+                    )
+                    .child(
+                        el().key("feed-play-full")
+                            .role("button")
+                            .label("Слушать полностью")
+                            .grow(1.0)
+                            .h(40.0)
+                            .radius(20.0)
+                            .fill(rgba(p.accent))
+                            .hover(rgba(p.accent_hover))
+                            .center()
+                            .on_press(move |s: &mut State| s.play_feed_full(item_for_full.clone()))
                             .child(
-                                col()
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .gap(6.0)
+                                row()
+                                    .gap(8.0)
+                                    .center_y()
                                     .child(
-                                        text(tr.title.clone())
-                                            .font(ty::HERO_TITLE)
+                                        icon(&icons::PLAY, 14.0)
+                                            .color(rgba(p.accent_ink))
+                                            .a11y_hidden(),
+                                    )
+                                    .child(
+                                        text("Слушать полностью")
+                                            .font(ty::UI_SEMIBOLD)
+                                            .color(rgba(p.accent_ink))
+                                            .a11y_hidden(),
+                                    ),
+                            ),
+                    ),
+            );
+
+        c.child(top_bar)
+            .child(el().grow(1.0).w_full().center().child(cover))
+            .child(bottom_scrim)
+    };
+
+    // Continuous vertical scrolling viewport: previous card peeks from top, active card
+    // sits dead-center, next card peeks from bottom, both dissolving via GPU edge fade.
+    let anim_t = if s.feed_prev_card.is_some() {
+        ((s.clock_secs - s.feed_anim_started_at) / 0.30).clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
+    let anim_e = 1.0 - (1.0 - anim_t).powi(3);
+    let dir = f32::from(s.feed_anim_dir);
+    let scroll_shift = if s.feed_prev_card.is_some() && anim_t < 1.0 {
+        dir * (1.0 - anim_e) * slot_stride
+    } else {
+        0.0
+    };
+    let active_y = center_y + scroll_shift;
+    let prev_peek_item = (items.len() > 1).then(|| &items[(idx + items.len() - 1) % items.len()]);
+    let next_peek_item = (items.len() > 1).then(|| &items[(idx + 1) % items.len()]);
+
+    let mut card_stage = el()
+        .key("feed-card-stage")
+        .w(card_w)
+        .min_w(card_w)
+        .h(stage_h)
+        .clip_rounded(0.0)
+        // Rune `clip_fade` order is `(left, top, right, bottom)`.
+        .clip_fade(0.0, fade_band, 0.0, fade_band);
+    if let Some(prev_it) = prev_peek_item {
+        let prev_el = build_card_el(prev_it, false, active_y - slot_stride, 0.72)
+            .on_press(|s: &mut State| s.step_feed(-1));
+        card_stage = card_stage.child(prev_el);
+    }
+    if let Some(next_it) = next_peek_item {
+        let next_el = build_card_el(next_it, false, active_y + slot_stride, 0.72)
+            .on_press(|s: &mut State| s.step_feed(1));
+        card_stage = card_stage.child(next_el);
+    }
+    if let Some(ref prev_tr) = s.feed_prev_card
+        && anim_t < 1.0
+    {
+        let out_y = center_y - dir * anim_e * slot_stride;
+        card_stage = card_stage.child(build_card_el(prev_tr, false, out_y, 1.0 - anim_e * 0.45));
+    }
+    card_stage = card_stage.child(build_card_el(tr, true, active_y, 1.0));
+    let card_stack = col().center().child(card_stage);
+
+    let rail_btn = |key: String,
+                    label: String,
+                    glyph: &'static Icon,
+                    active: bool,
+                    on_press: Box<dyn Fn(&mut State)>| {
+        col()
+            .gap(4.0)
+            .center()
+            .child(
+                el().key(key)
+                    .role("button")
+                    .label(label.clone())
+                    .size(44.0, 44.0)
+                    .min_w(44.0)
+                    .radius(22.0)
+                    .fill(rgba(if active { p.accent_soft } else { p.bg_elevated }))
+                    .border(0.5, rgba(if active { p.accent } else { p.line_subtle }))
+                    .hover(rgba(p.bg_hover))
+                    .center()
+                    .on_press(move |s: &mut State| on_press(s))
+                    .child(
+                        icon(glyph, 16.0)
+                            .color(rgba(if active { p.accent } else { p.text_2 }))
+                            .a11y_hidden(),
+                    ),
+            )
+            .child(text(label).font(ty::MICRO).color(rgba(if active {
+                p.text_1
+            } else {
+                p.text_2
+            })))
+    };
+
+    let rail = col()
+        .gap(12.0)
+        .center()
+        .child(rail_btn(
+            "feed-like".to_owned(),
+            if liked {
+                "Лайк".to_owned()
+            } else {
+                tr.likes.clone()
+            },
+            if liked {
+                &icons::HEART_FILL
+            } else {
+                &icons::HEART_LINE
+            },
+            liked,
+            Box::new(move |s| s.toggle_like_id(tid)),
+        ))
+        .child(rail_btn(
+            "feed-dislike".to_owned(),
+            "Скрыть".to_owned(),
+            &icons::THUMBS_DOWN,
+            disliked,
+            Box::new(move |s| {
+                s.toggle_dislike(tid);
+                s.step_feed(1);
+            }),
+        ))
+        .child(rail_btn(
+            "feed-pl-add".to_owned(),
+            "Плейлист".to_owned(),
+            &icons::PLAYLIST_ADD,
+            false,
+            Box::new(move |s| s.open_add_to_playlist(tr_for_pl.clone())),
+        ))
+        .child(rail_btn(
+            "feed-mix".to_owned(),
+            "Микс".to_owned(),
+            &icons::RADIO,
+            false,
+            Box::new(move |s| s.start_mix_from_track(tid)),
+        ))
+        .child(rail_btn(
+            "feed-share".to_owned(),
+            "Ссылка".to_owned(),
+            &icons::SHARE,
+            false,
+            Box::new(move |s| s.share_track(share_url.clone(), share_sec)),
+        ))
+        .child(
+            row()
+                .gap(4.0)
+                .pt(6.0)
+                .center_y()
+                .child(
+                    el().key("feed-prev-btn")
+                        .role("button")
+                        .label("Предыдущий трек")
+                        .size(30.0, 30.0)
+                        .radius(15.0)
+                        .fill(rgba(p.bg_elevated))
+                        .border(0.5, rgba(p.line_subtle))
+                        .hover(rgba(p.bg_hover))
+                        .center()
+                        .on_press(|s: &mut State| s.step_feed(-1))
+                        .child(
+                            icon(&icons::CHEVRON_UP, 14.0)
+                                .color(rgba(p.text_2))
+                                .a11y_hidden(),
+                        ),
+                )
+                .child(
+                    el().key("feed-next-btn")
+                        .role("button")
+                        .label("Следующий трек")
+                        .size(30.0, 30.0)
+                        .radius(15.0)
+                        .fill(rgba(p.bg_elevated))
+                        .border(0.5, rgba(p.line_subtle))
+                        .hover(rgba(p.bg_hover))
+                        .center()
+                        .on_press(|s: &mut State| s.step_feed(1))
+                        .child(
+                            icon(&icons::CHEVRON_DOWN, 14.0)
+                                .color(rgba(p.text_1))
+                                .a11y_hidden(),
+                        ),
+                ),
+        );
+
+    // Approved Variant C right panel: Artist card + real SoundCloud comments.
+    let artist_id_opt = tr.artist_id;
+    let is_self_artist =
+        artist_id_opt.is_some() && s.profile.as_ref().map(|pr| pr.id) == artist_id_opt;
+    let is_following = artist_id_opt.is_some_and(|aid| s.followed_artist_ids.contains(&aid));
+    let artist_name_open = tr.artist.clone();
+    let mut artist_row = row()
+        .w_full()
+        .gap(14.0)
+        .center_y()
+        .child(
+            el().size(52.0, 52.0)
+                .min_w(52.0)
+                .radius(26.0)
+                .fill(rgba(p.accent_soft))
+                .border(0.6, rgba(p.accent.with_alpha(120)))
+                .center()
+                .child(icon(&icons::USER, 20.0).color(rgba(p.text_1))),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    el().role("button")
+                        .label(format!("Открыть артиста {}", tr.artist))
+                        .on_press(move |s: &mut State| {
+                            if let Some(aid) = artist_id_opt {
+                                s.open_artist(aid, &artist_name_open);
+                            }
+                        })
+                        .child(
+                            text(tr.artist.clone())
+                                .font(ty::SECTION_TITLE)
+                                .color(rgba(p.text_1))
+                                .single_line()
+                                .truncate_fade(),
+                        ),
+                )
+                .child(
+                    text(format!("{} · {} просл.", tr.genre.label(), tr.plays))
+                        .font(ty::CAPTION)
+                        .color(rgba(p.text_2))
+                        .single_line()
+                        .truncate_fade(),
+                ),
+        );
+    if let Some(aid) = artist_id_opt
+        && !is_self_artist
+    {
+        artist_row = artist_row.child(pill_btn(
+            p,
+            "feed-follow-btn",
+            if is_following {
+                "Вы подписаны"
+            } else {
+                "Подписаться"
+            },
+            false,
+            32.0,
+            move |s| s.toggle_follow_artist(aid),
+        ));
+    }
+
+    let artist_card = col()
+        .key("feed-artist-card")
+        .w_full()
+        .padding(20.0)
+        .gap(12.0)
+        .radius(16.0)
+        .fill(rgba(p.bg_elevated))
+        .border(0.5, rgba(p.line_subtle))
+        .clip_rounded(16.0)
+        .child(artist_row)
+        .child(
+            text("Подбирается по вашим лайкам и истории прослушиваний.")
+                .font(ty::CAPTION)
+                .color(rgba(p.text_3))
+                .w_full()
+                .min_w(0.0),
+        );
+
+    let mut comments_list = col()
+        .key("feed-comments-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .gap(8.0);
+    if s.feed_comments.is_empty() {
+        comments_list = comments_list.child(
+            text("Комментариев к этому треку пока нет.")
+                .font(ty::CAPTION)
+                .color(rgba(p.text_3)),
+        );
+    } else {
+        for (ci, cm) in s.feed_comments.iter().enumerate() {
+            let safe_body: String = cm
+                .body
+                .split_whitespace()
+                .map(|w| {
+                    if w.chars().count() > 28 {
+                        let mut cut: String = w.chars().take(28).collect();
+                        cut.push('…');
+                        cut
+                    } else {
+                        w.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            comments_list = comments_list.child(
+                row()
+                    .key(format!("feed-cm-{ci}"))
+                    .w_full()
+                    .padding(12.0)
+                    .gap(10.0)
+                    .radius(12.0)
+                    .fill(rgba(p.bg_canvas))
+                    .border(0.5, rgba(p.line_subtle))
+                    .clip_rounded(12.0)
+                    .child(
+                        el().size(28.0, 28.0)
+                            .min_w(28.0)
+                            .radius(14.0)
+                            .fill(hex_alpha(cm.color_hex, 210))
+                            .center()
+                            .child(icon(&icons::USER, 12.0).color(hex(0xFFFFFF))),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(3.0)
+                            .clip_rounded(0.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .center_y()
+                                    .child(
+                                        text(cm.author.clone())
+                                            .font(ty::UI_MEDIUM)
                                             .color(rgba(p.text_1))
                                             .single_line()
                                             .truncate_fade(),
                                     )
-                                    .child(waveform_scrubber(
-                                        p,
-                                        WaveSpec {
-                                            key: &format!("feed-wave-{i}"),
-                                            bars_count: 96,
-                                            bar_w: 2.0,
-                                            fixed_gap: None,
-                                            seed: tr.id as u32,
-                                            custom_bars: feed_bars.as_deref(),
-                                            height: 34.0,
-                                            progress: if active { s.progress } else { 0.0 },
-                                            style: s.waveform,
-                                            comments: &[],
-                                            duration_sec: tr.duration_sec,
-                                            interactive: active,
-                                        },
-                                    ))
                                     .child(
-                                        row()
-                                            .gap(16.0)
-                                            .center_y()
-                                            .child(
-                                                text(format!("{} просл.", tr.plays))
-                                                    .font(ty::MONO_MICRO)
-                                                    .color(rgba(p.text_3)),
-                                            )
-                                            .child(
-                                                text(format!("{} коммент.", entry.comments_count))
-                                                    .font(ty::MONO_MICRO)
-                                                    .color(rgba(p.text_3)),
-                                            ),
+                                        text(format_duration(cm.timestamp_sec))
+                                            .font(ty::MONO_MICRO)
+                                            .color(rgba(p.accent)),
                                     ),
                             )
-                            .child(circle_play_btn(
-                                p,
-                                format!("feed-play-{i}"),
-                                active && s.playing,
-                                active,
-                                40.0,
-                                move |s| {
-                                    if s.tracks
-                                        .get(track_idx)
-                                        .is_some_and(|t| s.current_track().id == t.id)
-                                    {
-                                        s.toggle_playing();
-                                    } else {
-                                        s.play_track(track_idx, false);
-                                    }
-                                },
-                            )),
+                            .child(
+                                text(safe_body)
+                                    .font(ty::CAPTION)
+                                    .color(rgba(p.text_2))
+                                    .w_full()
+                                    .min_w(0.0),
+                            ),
                     ),
             );
         }
     }
 
-    col()
+    let comments_card = col()
+        .key("feed-comments-card")
         .w_full()
-        .gap(18.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(20.0)
+        .gap(14.0)
+        .radius(16.0)
+        .fill(rgba(p.bg_elevated))
+        .border(0.5, rgba(p.line_subtle))
+        .clip_rounded(16.0)
         .child(
-            col()
-                .gap(4.0)
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::COMMENT, 15.0).color(rgba(p.accent)))
                 .child(
-                    text("Лента подписок")
-                        .font(ty::STAGE_TITLE)
+                    text("Комментарии")
+                        .font(ty::SECTION_TITLE)
                         .color(rgba(p.text_1)),
-                )
-                .child(
-                    text("Свежие релизы и репосты от артистов, на которых вы подписаны.")
-                        .font(ty::BODY)
-                        .color(rgba(p.text_2)),
                 ),
         )
-        .child(list)
+        .child(comments_list);
+
+    let side_panel = col()
+        .grow(1.0)
+        .max_w(420.0)
+        .min_w(220.0)
+        .h(stage_h)
+        .gap(16.0)
+        .child(artist_card)
+        .child(comments_card);
+
+    col().w_full().h_full().gap(12.0).child(header).child(
+        el().key("feed-wheel-zone")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .on_layout(|s: &mut State, r: [f32; 4]| {
+                if r[3] > 180.0 && (s.feed_stage_h - r[3]).abs() > 1.0 {
+                    s.feed_stage_h = r[3];
+                }
+            })
+            .scroll(ScrollSpec::default())
+            .on_scroll_offset_state(|s: &mut State, pos, tx| {
+                let now = s.clock_secs;
+                if pos.offset[1] > 18.0 && (now - s.feed_last_wheel_at) > 0.36 {
+                    s.feed_last_wheel_at = now;
+                    s.step_feed(1);
+                    tx.scroll_to_instant("feed-wheel-zone", 0.0, 0.0);
+                }
+                tx.live_only();
+            })
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .h(stage_h)
+                    .px(8.0)
+                    .gap(18.0)
+                    .center()
+                    .child(card_stack)
+                    .child(rail)
+                    .child(side_panel),
+            ),
+    )
 }
 
 fn library_content(s: &State, p: Palette) -> El {
     let live = s.cmd_tx.is_some();
     let is_local_tab = s.likes_tab == LikesTab::Local;
+    let is_offline_tab = s.likes_tab == LikesTab::Offline;
     let is_history_tab = s.likes_tab == LikesTab::History;
     let source_likes: &[crate::backend::UiTrack] = if is_history_tab {
         &s.history_tracks
+    } else if is_offline_tab {
+        &s.offline_tracks
     } else if is_local_tab {
         &s.local_liked_tracks
     } else if !s.liked_tracks.is_empty() || live {
@@ -2633,6 +3615,8 @@ fn library_content(s: &State, p: Palette) -> El {
     };
     let liked_count = if is_history_tab {
         s.history_tracks.len()
+    } else if is_offline_tab {
+        s.offline_tracks.len()
     } else if is_local_tab {
         s.local_liked_tracks.len()
     } else if !s.liked_tracks.is_empty() || live {
@@ -2641,7 +3625,7 @@ fn library_content(s: &State, p: Palette) -> El {
         s.tracks.iter().filter(|t| t.liked).count()
     };
     let mut rows = col().w_full().gap(2.0);
-    if source_likes.is_empty() && (live || is_history_tab) {
+    if source_likes.is_empty() && (live || is_history_tab || is_offline_tab) {
         rows = rows.child(
             el().key("lib-likes-empty")
                 .w_full()
@@ -2652,6 +3636,8 @@ fn library_content(s: &State, p: Palette) -> El {
                 .child(
                     text(if is_history_tab {
                         "История прослушивания пока пуста."
+                    } else if is_offline_tab {
+                        "Сохранённых офлайн треков пока нет."
                     } else if is_local_tab {
                         "Локальных лайков пока нет."
                     } else if s.auth_user.is_some() {
@@ -2667,6 +3653,7 @@ fn library_content(s: &State, p: Palette) -> El {
         for (idx, tr) in source_likes.iter().enumerate() {
             if !live
                 && !is_local_tab
+                && !is_offline_tab
                 && !is_history_tab
                 && s.liked_tracks.is_empty()
                 && !s.is_liked(idx)
@@ -2681,7 +3668,11 @@ fn library_content(s: &State, p: Palette) -> El {
                     track: tr,
                     active: s.current_track().id == tr.id,
                     playing: s.playing,
-                    liked: if is_history_tab { tr.liked } else { true },
+                    liked: if is_history_tab || is_offline_tab {
+                        tr.liked
+                    } else {
+                        true
+                    },
                     row_h: s.density.row_height(),
                     progress: s.progress,
                     cover: s.artwork_for(tr.artwork_url.as_deref()),
@@ -2695,9 +3686,59 @@ fn library_content(s: &State, p: Palette) -> El {
     } else {
         DEMO_PLAYLISTS.len()
     };
-    let mut pl_grid = row().w_full().gap(12.0);
+    let mut pl_grid = row().w_full().gap(12.0).child(
+        col()
+            .key("lib-pl-offline")
+            .role("button")
+            .label("Сохранённые офлайн")
+            .focusable(true)
+            .grow(1.0)
+            .min_w(0.0)
+            .padding(14.0)
+            .gap(10.0)
+            .radius(radius::LG)
+            .fill(rgba(if is_offline_tab {
+                p.accent_soft
+            } else {
+                p.bg_elevated
+            }))
+            .border(
+                0.5,
+                rgba(if is_offline_tab {
+                    p.accent
+                } else {
+                    p.line_subtle
+                }),
+            )
+            .hover(rgba(p.bg_hover))
+            .on_press(|s: &mut State| s.likes_tab = LikesTab::Offline)
+            .child(
+                el().size(44.0, 44.0)
+                    .radius(radius::MD)
+                    .fill(rgba(p.accent_soft))
+                    .border(0.5, rgba(p.accent.with_alpha(96)))
+                    .center()
+                    .child(icon(&icons::DOWNLOAD, 18.0).color(rgba(p.accent))),
+            )
+            .child(
+                col()
+                    .gap(2.0)
+                    .child(
+                        text("Сохранённые офлайн")
+                            .font(ty::UI_MEDIUM)
+                            .color(rgba(p.text_1))
+                            .single_line()
+                            .truncate_fade(),
+                    )
+                    .child(
+                        text(format!("{} треков", s.offline_tracks.len()))
+                            .font(ty::MONO_MICRO)
+                            .color(rgba(p.text_3)),
+                    ),
+            ),
+    );
     if !s.playlists.is_empty() {
-        for (i, pl) in s.playlists.iter().take(4).enumerate() {
+        for (i, pl) in s.playlists.iter().take(3).enumerate() {
             let pl_clone = pl.clone();
             pl_grid = pl_grid.child(
                 col()
@@ -2818,6 +3859,7 @@ fn library_content(s: &State, p: Palette) -> El {
                     |s| {
                         let list = match s.likes_tab {
                             LikesTab::History => &s.history_tracks,
+                            LikesTab::Offline => &s.offline_tracks,
                             LikesTab::Local => &s.local_liked_tracks,
                             LikesTab::SoundCloud => &s.liked_tracks,
                         };
@@ -2891,6 +3933,8 @@ fn library_content(s: &State, p: Palette) -> El {
                         .child(
                             text(if is_history_tab {
                                 "История прослушивания"
+                            } else if is_offline_tab {
+                                "Сохранённые офлайн"
                             } else {
                                 "Понравившиеся треки"
                             })
@@ -2912,18 +3956,20 @@ fn library_content(s: &State, p: Palette) -> El {
                             let tab_idx = match s.likes_tab {
                                 LikesTab::SoundCloud => 0,
                                 LikesTab::Local => 1,
-                                LikesTab::History => 2,
+                                LikesTab::Offline => 2,
+                                LikesTab::History => 3,
                             };
                             controls.child(segmented(
                                 p,
                                 "lib-likes-tab",
-                                &["SoundCloud", "Локальные", "История"],
+                                &["SoundCloud", "Локальные", "Офлайн", "История"],
                                 tab_idx,
-                                92.0,
+                                88.0,
                                 |s, i| {
                                     s.likes_tab = match i {
                                         1 => LikesTab::Local,
-                                        2 => LikesTab::History,
+                                        2 => LikesTab::Offline,
+                                        3 => LikesTab::History,
                                         _ => LikesTab::SoundCloud,
                                     };
                                 },
@@ -2987,27 +4033,21 @@ fn scale_rgb(rgb: u32, factor: f32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-/// Renders one of the 4 approved cover-tinted backgrounds (zero photo projection, zero hard circles).
-pub(crate) fn hero_bg_layers(
-    s: &State,
-    _p: Palette,
-    art_hex: u32,
-    _pulse: f32,
-    fullscreen: bool,
-) -> Vec<El> {
-    let tr = s.current_track();
-    let has_real_cover = s.dominant_accent_url.is_some()
-        && s.dominant_accent_url.as_deref() == tr.artwork_url.as_deref();
-    let pal: [u32; 4] = if has_real_cover {
-        s.cover_palette
-    } else {
-        [
-            art_hex,
-            scale_rgb(art_hex, 0.78),
-            scale_rgb(art_hex, 0.56),
-            scale_rgb(art_hex, 1.12),
-        ]
-    };
+fn feed_palette_for(s: &State, artwork_url: Option<&str>, art_hex: u32) -> [u32; 4] {
+    if let Some(url) = artwork_url
+        && let Some(pal) = s.feed_card_palettes.get(url)
+    {
+        return *pal;
+    }
+    [
+        art_hex,
+        scale_rgb(art_hex, 0.78),
+        scale_rgb(art_hex, 0.56),
+        scale_rgb(art_hex, 1.12),
+    ]
+}
+
+fn bg_layers_for_palette(s: &State, pal: [u32; 4], fullscreen: bool) -> Vec<El> {
     if s.auto_eco || s.hero_bg_effect == HeroBgEffect::Static {
         // Minimal mode still carries a subtle static tint matched to the actual cover.
         return vec![
@@ -3038,6 +4078,30 @@ pub(crate) fn hero_bg_layers(
             .shader(sh)
             .a11y_hidden(),
     ]
+}
+
+/// Renders one of the 4 approved cover-tinted backgrounds (zero photo projection, zero hard circles).
+pub(crate) fn hero_bg_layers(
+    s: &State,
+    _p: Palette,
+    art_hex: u32,
+    _pulse: f32,
+    fullscreen: bool,
+) -> Vec<El> {
+    let tr = s.current_track();
+    let has_real_cover = s.dominant_accent_url.is_some()
+        && s.dominant_accent_url.as_deref() == tr.artwork_url.as_deref();
+    let pal: [u32; 4] = if has_real_cover {
+        s.cover_palette
+    } else {
+        [
+            art_hex,
+            scale_rgb(art_hex, 0.78),
+            scale_rgb(art_hex, 0.56),
+            scale_rgb(art_hex, 1.12),
+        ]
+    };
+    bg_layers_for_palette(s, pal, fullscreen)
 }
 
 fn track_content(s: &State, p: Palette) -> El {
@@ -3074,9 +4138,16 @@ fn track_content(s: &State, p: Palette) -> El {
     let right_lyrics = row()
         .grow(1.0)
         .min_w(0.0)
-        .gap(22.0)
+        .gap(20.0)
         .center_y()
-        .child(el().w(1.0).h(184.0).fill(rgba(p.line_subtle)).a11y_hidden())
+        .child(
+            el().key("stage-lyrics-divider")
+                .w(1.0)
+                .h(184.0)
+                .motion(motion::SNAPPY)
+                .fill(rgba(p.line_subtle))
+                .a11y_hidden(),
+        )
         .child(mini_karaoke_panel(s, p));
 
     // D3 full-width hero card with selectable ambient background layers clipped inside rounded bounds.
@@ -3084,7 +4155,7 @@ fn track_content(s: &State, p: Palette) -> El {
         .w_full()
         .min_w(0.0)
         .padding(24.0)
-        .gap(22.0)
+        .gap(16.0)
         .center_y()
         .radius(radius::CANVAS)
         .fill(rgba(p.bg_elevated))
@@ -3100,7 +4171,12 @@ fn track_content(s: &State, p: Palette) -> El {
     for layer in hero_bg_layers(s, p, tr.art_hex, pulse, false) {
         stage = stage.child(layer);
     }
-    let meta_col = col().min_w(0.0).gap(10.0).w(340.0);
+    let meta_col = col()
+        .min_w(0.0)
+        .pl(6.0)
+        .gap(10.0)
+        .w(if s.playing { 340.0 } else { 356.0 })
+        .motion(motion::SNAPPY);
     let stage = stage
         .child(glow_stage)
         .child(
@@ -3127,7 +4203,7 @@ fn track_content(s: &State, p: Palette) -> El {
                         ),
                 )
                 .child({
-                    let title_offset = if tr.title.chars().count() > 20 {
+                    let title_offset = if tr.title.chars().count() > 26 {
                         compute_marquee_offset(&tr.title, s.clock_secs, !s.auto_eco) * 1.4
                     } else {
                         0.0
@@ -3167,7 +4243,7 @@ fn track_content(s: &State, p: Palette) -> El {
                 })
                 .child(
                     row()
-                        .gap(8.0)
+                        .gap(6.0)
                         .center_y()
                         .pt(6.0)
                         .pb(2.0)
@@ -3216,22 +4292,6 @@ fn track_content(s: &State, p: Palette) -> El {
                         ))
                         .child(icon_btn(
                             IconBtn {
-                                key: "stage-repost".into(),
-                                label: "Репост",
-                                glyph: &icons::REPOST,
-                                size: 15.0,
-                                box_size: 32.0,
-                                fg: rgba(if s.reposted_track_ids.contains(&cur_id) {
-                                    p.accent
-                                } else {
-                                    p.text_2
-                                }),
-                                hover_bg: rgba(p.text_1.with_alpha(20)),
-                            },
-                            move |s| s.toggle_repost_track(cur_id),
-                        ))
-                        .child(icon_btn(
-                            IconBtn {
                                 key: "stage-add-pl".into(),
                                 label: "Добавить в плейлист",
                                 glyph: &icons::PLAYLIST_ADD,
@@ -3248,14 +4308,42 @@ fn track_content(s: &State, p: Palette) -> El {
                         .child(icon_btn(
                             IconBtn {
                                 key: "stage-dl".into(),
-                                label: "Сохранить офлайн",
-                                glyph: &icons::DOWNLOAD,
+                                label: if tr.offline {
+                                    "Удалить из офлайна"
+                                } else {
+                                    "Сохранить офлайн"
+                                },
+                                glyph: if tr.offline {
+                                    &icons::TRASH
+                                } else {
+                                    &icons::DOWNLOAD
+                                },
                                 size: 15.0,
                                 box_size: 32.0,
-                                fg: rgba(if tr.offline { p.accent } else { p.text_2 }),
-                                hover_bg: rgba(p.text_1.with_alpha(20)),
+                                fg: if tr.offline {
+                                    hex(0xEF4444)
+                                } else {
+                                    rgba(p.text_2)
+                                },
+                                hover_bg: if tr.offline {
+                                    hex_alpha(0xEF4444, 34)
+                                } else {
+                                    rgba(p.text_1.with_alpha(20))
+                                },
                             },
                             |s| s.toggle_offline_current(),
+                        ))
+                        .child(icon_btn(
+                            IconBtn {
+                                key: "stage-mix".into(),
+                                label: "Создать микс по треку",
+                                glyph: &icons::RADIO,
+                                size: 15.0,
+                                box_size: 32.0,
+                                fg: rgba(if s.wave_active { p.accent } else { p.text_2 }),
+                                hover_bg: rgba(p.text_1.with_alpha(20)),
+                            },
+                            move |s| s.start_mix_from_track(cur_id),
                         ))
                         .child(icon_btn(
                             IconBtn {
@@ -3737,6 +4825,20 @@ fn settings_shell(s: &State, p: Palette) -> El {
             &icons::DATABASE,
             SettingsSection::Storage,
         ))
+        .child({
+            #[cfg(any(debug_assertions, feature = "test-harness"))]
+            {
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .child(el().h(0.5).mx(10.0).my(6.0).fill(rgba(p.line_subtle)))
+                    .child(cat("set-cat-debug", &icons::BOLT, SettingsSection::Debug))
+            }
+            #[cfg(not(any(debug_assertions, feature = "test-harness")))]
+            {
+                el()
+            }
+        })
         .child(el().grow(1.0))
         .child(el().h(0.5).mx(10.0).my(6.0).fill(rgba(p.line_subtle)))
         .child(
@@ -4512,7 +5614,103 @@ fn settings_section_body(s: &State, p: Palette) -> El {
                 )],
             )),
         SettingsSection::Storage => storage_settings_panel(s, p),
+        #[cfg(any(debug_assertions, feature = "test-harness"))]
+        SettingsSection::Debug => debug_settings_panel(s, p),
     }
+}
+
+#[cfg(any(debug_assertions, feature = "test-harness"))]
+fn debug_settings_panel(s: &State, p: Palette) -> El {
+    col()
+        .w_full()
+        .gap(20.0)
+        .child(settings_group(
+            p,
+            "Экраны и модалки",
+            vec![
+                settings_row(
+                    p,
+                    "Экран приветствия",
+                    "Открыть онбординг заново.",
+                    pill_btn(p, "dbg-open-onb", "Открыть", false, 30.0, |s| {
+                        s.route = Route::Onboarding;
+                    }),
+                ),
+                settings_row(
+                    p,
+                    "Окно входа",
+                    "Показать auth_modal с ручным вводом токена.",
+                    pill_btn(p, "dbg-open-auth", "Открыть", false, 30.0, |s| {
+                        s.auth_modal_open = true;
+                        s.auth_error = None;
+                    }),
+                ),
+                settings_row(
+                    p,
+                    "Окно обновления",
+                    "Показать превью update_modal с тестовым changelog.",
+                    pill_btn(p, "dbg-open-update", "Открыть", false, 30.0, |s| {
+                        s.update_info = Some(crate::backend::UpdateInfo {
+                            version: "9.9.9-debug".to_owned(),
+                            tag: "v9.9.9-debug".to_owned(),
+                            body: "## Что нового\n- **Тестовая запись** для проверки Markdown\n- Кнопка `Позже` сворачивает окно".to_owned(),
+                            zip_url: String::new(),
+                            sha256_url: None,
+                        });
+                        s.update_minimized = false;
+                        s.update_modal_open = true;
+                    }),
+                ),
+            ],
+        ))
+        .child(settings_group(
+            p,
+            "Состояния и уведомления",
+            vec![
+                settings_row(
+                    p,
+                    "Тестовые тосты",
+                    "Проверить стек in-app уведомлений (успех и ошибка).",
+                    row()
+                        .gap(6.0)
+                        .child(pill_btn(p, "dbg-toast-ok", "OK", false, 30.0, |s| {
+                            s.push_toast("Трек скачан в офлайн (тест)", false);
+                        }))
+                        .child(pill_btn(p, "dbg-toast-err", "Ошибка", false, 30.0, |s| {
+                            s.push_toast("Не удалось загрузить поток (тест)", true);
+                        })),
+                ),
+                settings_row(
+                    p,
+                    "Skeleton в Трендах",
+                    "Включить или выключить загрузку в Трендах.",
+                    tactile_switch(
+                        p,
+                        "dbg-trends-skel",
+                        "Skeleton в Трендах",
+                        s.trends_loading,
+                        |s| {
+                            s.trends_loading = !s.trends_loading;
+                            if s.trends_loading {
+                                s.navigate(Route::Trends);
+                            }
+                        },
+                    ),
+                ),
+                settings_row(
+                    p,
+                    "Симуляция без rustcloud-auth.exe",
+                    "При нажатии входа показывать ошибку отсутствия бинаря.",
+                    tactile_switch(
+                        p,
+                        "dbg-no-auth-exe",
+                        "Симуляция отсутствия rustcloud-auth.exe",
+                        s.debug_simulate_no_auth_exe,
+                        |s| s.debug_simulate_no_auth_exe = !s.debug_simulate_no_auth_exe,
+                    ),
+                ),
+            ],
+        ))
 }
 
 fn role_badge(tier: &str, p: Palette, size: f32) -> El {
@@ -4862,6 +6060,7 @@ pub(crate) fn player_dock(s: &State, p: Palette) -> El {
         .fill(rgba(p.bg_dock))
         .border(0.5, rgba(p.line_strong))
         .shadow(10.0, 28.0, rgba(p.shadow_dock))
+        .motion(motion::SETTLE)
         .on_press(|_: &mut State| {});
 
     if !s.eco_background {
@@ -5047,20 +6246,6 @@ pub(crate) fn player_dock(s: &State, p: Palette) -> El {
             },
             |s| s.step_track(1),
         ));
-    if !compact {
-        center = center.child(icon_btn(
-            IconBtn {
-                key: "dock-repeat".into(),
-                label: "Повтор",
-                glyph: &icons::REPEAT,
-                size: 14.0,
-                box_size: 26.0,
-                fg: rgba(if s.repeat { p.accent } else { p.text_3 }),
-                hover_bg: rgba(p.bg_hover),
-            },
-            |s| s.repeat = !s.repeat,
-        ));
-    }
     let center = center
         .child(
             text(format_duration(
@@ -5071,10 +6256,12 @@ pub(crate) fn player_dock(s: &State, p: Palette) -> El {
             .w(36.0),
         )
         .child({
-            // Use the live `on_layout`-measured width once available; before the first layout
-            // pass, fall back to a mode-specific count that never overflows the dock.
-            let dock_bars_count = if s.dock_wave_w > 24.0 {
-                ((s.dock_wave_w + 2.0) / 4.0).floor().clamp(16.0, 240.0) as usize
+            // Use the live `on_layout`-measured width once available (with 4px edge margin so
+            // bars and the 2px playhead never touch or clip past either end).
+            let dock_bars_count = if s.dock_wave_w > 28.0 {
+                ((s.dock_wave_w - 4.0 + 2.0) / 4.0)
+                    .floor()
+                    .clamp(16.0, 240.0) as usize
             } else if compact {
                 46
             } else if s.karaoke_open {
@@ -5207,20 +6394,34 @@ pub(crate) fn player_dock(s: &State, p: Palette) -> El {
             },
         ));
 
-    el().w_full().absolute(0.0, 0.0).h_full().child(
-        el().w_full()
-            .px(16.0)
-            .pb(14.0)
-            .absolute(0.0, 0.0)
-            .h_full()
-            .child(
-                col()
-                    .w_full()
-                    .h_full()
-                    .child(el().grow(1.0))
-                    .child(dock.child(left).child(center).child(right)),
-            ),
-    )
+    let sb_w = if s.sidebar_collapsed { 58.0 } else { 224.0 };
+    let pad_l = if s.karaoke_open {
+        24.0
+    } else {
+        8.0 + sb_w + 8.0 + 16.0
+    };
+    let pad_r = if s.karaoke_open {
+        24.0
+    } else if s.queue_open {
+        8.0 + 284.0 + 8.0 + 16.0
+    } else {
+        8.0 + 16.0
+    };
+    el().key("player-dock-host")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .pl(pad_l)
+        .pr(pad_r)
+        .pb(22.0)
+        .motion(motion::SETTLE)
+        .child(
+            col()
+                .w_full()
+                .h_full()
+                .child(el().grow(1.0))
+                .child(dock.child(left).child(center).child(right)),
+        )
 }
 
 /// Right-hand `Next up` queue drawer matching OpenCode's recessed side panel craft.
@@ -5333,55 +6534,368 @@ fn queue_drawer(s: &State, p: Palette) -> El {
         .child(list)
 }
 
-/// Sign-in modal matching approved `RustCloud / Вход в SoundCloud (RU, Dark)` Penpot artboard.
+/// Two-step sign-in modal matching approved `RustCloud / Stage 4 — Поэтапный вход (RU, Dark)` artboard.
 fn auth_modal(s: &State, p: Palette) -> El {
-    let steps = [
-        (
-            "1",
-            "Нажмите кнопку ниже — откроется встроенное окно входа SoundCloud (Google, Apple, email или 2FA).",
-        ),
-        (
-            "2",
-            "После входа окно закроется само, а сессия сохранится в Диспетчере Windows.",
-        ),
-        (
-            "3",
-            "Если нужно, можно также вставить cookie oauth_token вручную в поле ниже.",
-        ),
-    ];
+    let step = s.auth_step.min(1);
+    let dots = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            el().w(if step == 0 { 22.0 } else { 8.0 })
+                .h(5.0)
+                .radius(2.5)
+                .motion(motion::SNAPPY)
+                .fill(rgba(if step == 0 { p.accent } else { p.bg_active }))
+                .a11y_hidden(),
+        )
+        .child(
+            el().w(if step == 1 { 22.0 } else { 8.0 })
+                .h(5.0)
+                .radius(2.5)
+                .motion(motion::SNAPPY)
+                .fill(rgba(if step == 1 { p.accent } else { p.bg_active }))
+                .a11y_hidden(),
+        );
 
-    let mut steps_col = col().w_full().gap(10.0).child(
-        text("Как подключить аккаунт (3 простых шага)")
-            .font(ty::CAPTION_MEDIUM)
-            .color(rgba(p.text_1)),
-    );
-    for (num, body) in steps {
-        steps_col = steps_col.child(
+    let header = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .child(dots)
+        .child(
+            row()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(format!("Шаг {} из 2", step + 1))
+                        .font(ty::MONO_MICRO)
+                        .color(rgba(p.text_3)),
+                )
+                .child(icon_btn(
+                    IconBtn {
+                        key: "auth-close".into(),
+                        label: "Закрыть окно входа",
+                        glyph: &icons::CLOSE,
+                        size: 14.0,
+                        box_size: 26.0,
+                        fg: rgba(p.text_2),
+                        hover_bg: rgba(p.bg_hover),
+                    },
+                    |s| {
+                        s.auth_step = 0;
+                        s.auth_modal_open = false;
+                    },
+                )),
+        );
+
+    let err_note = s.auth_error.as_ref().map(|err| {
+        text(err.clone())
+            .font(ty::MICRO)
+            .color(rgba(p.accent))
+            .w_full()
+            .wrap()
+    });
+
+    let body = if step == 0 {
+        let mut c = col()
+            .w_full()
+            .center()
+            .gap(16.0)
+            .pt(6.0)
+            .child(icon(&icons::LOGO, 54.0).color(rgba(p.accent)).a11y_hidden())
+            .child(
+                col()
+                    .w_full()
+                    .center()
+                    .gap(8.0)
+                    .child(
+                        text("Войдите в SoundCloud")
+                            .font(ty::STAGE_TITLE)
+                            .color(rgba(p.text_1)),
+                    )
+                    .child(
+                        text("Откроется защищённое окно браузера. Логин и пароль остаются только на стороне SoundCloud.")
+                            .font(ty::CAPTION)
+                            .color(rgba(p.text_2))
+                            .w_full()
+                            .wrap(),
+                    ),
+            )
+            .child(
+                el().key("auth-browser-btn")
+                    .role("button")
+                    .label("Войти через SoundCloud")
+                    .focusable(true)
+                    .w_full()
+                    .h(46.0)
+                    .radius(10.0)
+                    .fill(rgba(p.accent))
+                    .hover(rgba(p.accent_hover))
+                    .center()
+                    .on_press(|s: &mut State| s.open_browser_signin())
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                icon(&icons::GLOBE, 16.0)
+                                    .color(rgba(p.accent_ink))
+                                    .a11y_hidden(),
+                            )
+                            .child(
+                                text("Войти через SoundCloud")
+                                    .font(ty::UI_SEMIBOLD)
+                                    .color(rgba(p.accent_ink))
+                                    .a11y_hidden(),
+                            ),
+                    ),
+            );
+        if let Some(note) = err_note {
+            c = c.child(note);
+        }
+        c.child(
+            el().key("auth-to-step2")
+                .role("button")
+                .label("Запасной способ по oauth_token")
+                .focusable(true)
+                .px(10.0)
+                .py(6.0)
+                .radius(radius::MD)
+                .hover(rgba(p.bg_hover))
+                .on_press(|s: &mut State| s.auth_step = 1)
+                .child(
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .child(
+                            text("Запасной способ по oauth_token")
+                                .font(ty::CAPTION_MEDIUM)
+                                .color(rgba(p.text_2))
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            icon(&icons::FORWARD, 13.0)
+                                .color(rgba(p.text_3))
+                                .a11y_hidden(),
+                        ),
+                ),
+        )
+        .child(el().w_full().h(0.5).fill(rgba(p.line_subtle)))
+        .child(
             row()
                 .w_full()
-                .gap(10.0)
+                .justify_between()
+                .center_y()
                 .child(
-                    el().size(22.0, 22.0)
-                        .radius(11.0)
-                        .fill(rgba(p.accent_soft))
-                        .border(0.5, rgba(p.accent.with_alpha(120)))
-                        .center()
-                        .child(text(num).font(ty::MONO_MICRO).color(rgba(p.accent))),
+                    text("Тренды и поиск работают без входа")
+                        .font(ty::MICRO)
+                        .color(rgba(p.text_3)),
                 )
                 .child(
-                    text(body)
-                        .font(ty::CAPTION)
+                    el().key("auth-guest-btn")
+                        .role("button")
+                        .label("Как гость")
+                        .focusable(true)
+                        .px(6.0)
+                        .py(4.0)
+                        .radius(radius::SM)
+                        .hover(rgba(p.bg_hover))
+                        .on_press(|s: &mut State| {
+                            s.auth_step = 0;
+                            s.auth_modal_open = false;
+                        })
+                        .child(
+                            row()
+                                .gap(4.0)
+                                .center_y()
+                                .child(
+                                    text("Как гость")
+                                        .font(ty::CAPTION_MEDIUM)
+                                        .color(rgba(p.text_1))
+                                        .a11y_hidden(),
+                                )
+                                .child(
+                                    icon(&icons::FORWARD, 13.0)
+                                        .color(rgba(p.text_2))
+                                        .a11y_hidden(),
+                                ),
+                        ),
+                ),
+        )
+    } else {
+        let mut c = col()
+            .w_full()
+            .gap(14.0)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        el().key("auth-back-step1")
+                            .role("button")
+                            .label("Назад к окну входа")
+                            .focusable(true)
+                            .px(6.0)
+                            .py(4.0)
+                            .radius(radius::SM)
+                            .hover(rgba(p.bg_hover))
+                            .on_press(|s: &mut State| s.auth_step = 0)
+                            .child(
+                                row()
+                                    .gap(5.0)
+                                    .center_y()
+                                    .child(
+                                        icon(&icons::BACK, 13.0)
+                                            .color(rgba(p.text_2))
+                                            .a11y_hidden(),
+                                    )
+                                    .child(
+                                        text("Назад к окну входа")
+                                            .font(ty::CAPTION_MEDIUM)
+                                            .color(rgba(p.text_2))
+                                            .a11y_hidden(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        el().key("auth-sys-browser-btn")
+                            .role("button")
+                            .label("Открыть в браузере")
+                            .focusable(true)
+                            .px(6.0)
+                            .py(4.0)
+                            .radius(radius::SM)
+                            .hover(rgba(p.bg_hover))
+                            .on_press(|s: &mut State| s.open_system_browser_signin())
+                            .child(
+                                row()
+                                    .gap(4.0)
+                                    .center_y()
+                                    .child(
+                                        text("Браузер")
+                                            .font(ty::CAPTION_MEDIUM)
+                                            .color(rgba(p.text_2))
+                                            .a11y_hidden(),
+                                    )
+                                    .child(
+                                        icon(&icons::EXTERNAL, 12.0)
+                                            .color(rgba(p.text_3))
+                                            .a11y_hidden(),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                col()
+                    .gap(6.0)
+                    .child(
+                        text("Вход по oauth_token")
+                            .font(ty::HERO_TITLE)
+                            .color(rgba(p.text_1)),
+                    )
+                    .child(
+                        text("1. Войдите в браузере на soundcloud.com\n2. F12 → Application → Cookies → oauth_token\n3. Скопируйте значение и нажмите «Вставить»")
+                            .font(ty::CAPTION)
+                            .color(rgba(p.text_2))
+                            .w_full()
+                            .wrap(),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        text("Значение cookie")
+                            .font(ty::CAPTION_MEDIUM)
+                            .color(rgba(p.text_2)),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                row()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .h(40.0)
+                                    .px(12.0)
+                                    .center_y()
+                                    .radius(radius::LG)
+                                    .fill(rgba(p.bg_elevated))
+                                    .border(0.6, rgba(p.line_strong))
+                                    .clip_rounded(radius::LG)
+                                    .on_press(|_: &mut State, tx: &mut Tx| {
+                                        tx.focus("auth-oauth-input", false);
+                                    })
+                                    .child(
+                                        secret_input(&s.oauth_input, ty::MONO_DATA)
+                                            .key("auth-oauth-input")
+                                            .label("SoundCloud OAuth токен")
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .color(rgba(p.text_1))
+                                            .placeholder("2-xxxxxx-xxxxxxxx", rgba(p.text_3))
+                                            .on_secret_edit(|s: &mut State| &mut s.oauth_input)
+                                            .on_submit(|s: &mut State, _| s.submit_oauth_token()),
+                                    ),
+                            )
+                            .child(pill_btn(
+                                p,
+                                "auth-paste-btn",
+                                "Вставить",
+                                false,
+                                40.0,
+                                |s| s.connect_oauth_from_clipboard(),
+                            )),
+                    )
+                    .child(
+                        el().key("auth-connect-btn")
+                            .role("button")
+                            .label("Подключить аккаунт")
+                            .focusable(true)
+                            .w_full()
+                            .h(44.0)
+                            .radius(10.0)
+                            .fill(rgba(p.accent))
+                            .hover(rgba(p.accent_hover))
+                            .center()
+                            .on_press(|s: &mut State| s.submit_oauth_token())
+                            .child(
+                                text("Подключить аккаунт")
+                                    .font(ty::UI_SEMIBOLD)
+                                    .color(rgba(p.accent_ink))
+                                    .a11y_hidden(),
+                            ),
+                    ),
+            );
+        if let Some(note) = err_note {
+            c = c.child(note);
+        }
+        c.child(
+            row()
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(radius::LG)
+                .fill(rgba(p.bg_elevated))
+                .border(0.5, rgba(p.line_subtle))
+                .child(
+                    icon(&icons::LOCK, 14.0)
+                        .color(rgba(p.status_ok))
+                        .a11y_hidden(),
+                )
+                .child(
+                    text("Токен хранится только в Диспетчере учётных данных Windows.")
+                        .font(ty::MICRO)
                         .color(rgba(p.text_2))
                         .grow(1.0)
                         .wrap(),
                 ),
-        );
-    }
-
-    let note = if let Some(ref err) = s.auth_error {
-        err.clone()
-    } else {
-        "SoundCloud закрыл регистрацию сторонних OAuth-приложений, поэтому автоматический редирект недоступен.".to_owned()
+        )
     };
 
     el().key("auth-modal")
@@ -5392,253 +6906,16 @@ fn auth_modal(s: &State, p: Palette) -> El {
         .center()
         .child(
             col()
-                .w(480.0)
+                .key("auth-card")
+                .w(440.0)
                 .padding(24.0)
-                .gap(14.0)
+                .gap(16.0)
                 .radius(14.0)
                 .fill(rgba(p.bg_canvas))
-                .border(0.5, rgba(p.line_strong))
+                .border(0.7, rgba(p.line_strong))
                 .shadow(16.0, 48.0, rgba(p.shadow_dock))
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .center_y()
-                        .child(
-                            row()
-                                .gap(10.0)
-                                .center_y()
-                                .child(
-                                    icon(&icons::LOGO, 36.0)
-                                        .color(rgba(p.accent))
-                                        .a11y_hidden(),
-                                )
-                                .child(
-                                    text("Вход в SoundCloud")
-                                        .font(ty::HERO_TITLE)
-                                        .color(rgba(p.text_1)),
-                                ),
-                        )
-                        .child(icon_btn(
-                            IconBtn {
-                                key: "auth-close".into(),
-                                label: "Закрыть окно входа",
-                                glyph: &icons::CLOSE,
-                                size: 15.0,
-                                box_size: 28.0,
-                                fg: rgba(p.text_2),
-                                hover_bg: rgba(p.bg_hover),
-                            },
-                            |s| s.auth_modal_open = false,
-                        )),
-                )
-                .child(
-                    text("Синхронизация лайков, ленты и плейлистов. Пароль никогда не вводится и не хранится в RustCloud.")
-                        .font(ty::CAPTION)
-                        .color(rgba(p.text_2))
-                        .w_full()
-                        .wrap(),
-                )
-                .child(
-                    el().w_full()
-                        .padding(14.0)
-                        .radius(11.0)
-                        .fill(rgba(p.bg_elevated))
-                        .border(0.5, rgba(p.line_subtle))
-                        .child(steps_col),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .child(
-                            el().key("auth-browser-btn")
-                                .role("button")
-                                .label("Открыть окно входа SoundCloud")
-                                .focusable(true)
-                                .grow(1.0)
-                                .h(40.0)
-                                .radius(9.0)
-                                .fill(rgba(p.accent))
-                                .hover(rgba(p.accent_hover))
-                                .center()
-                                .on_press(|s: &mut State| s.open_browser_signin())
-                                .child(
-                                    row()
-                                        .gap(7.0)
-                                        .center_y()
-                                        .child(
-                                            icon(&icons::EXTERNAL, 14.0)
-                                                .color(rgba(p.accent_ink))
-                                                .a11y_hidden(),
-                                        )
-                                        .child(
-                                            text("Окно входа")
-                                                .font(ty::UI_MEDIUM)
-                                                .color(rgba(p.accent_ink))
-                                                .a11y_hidden(),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            el().key("auth-sys-browser-btn")
-                                .role("button")
-                                .label("Войти в обычном браузере")
-                                .focusable(true)
-                                .grow(1.0)
-                                .h(40.0)
-                                .radius(9.0)
-                                .fill(rgba(p.bg_elevated))
-                                .border(0.5, rgba(p.line_strong))
-                                .hover(rgba(p.bg_hover))
-                                .center()
-                                .on_press(|s: &mut State| s.open_system_browser_signin())
-                                .child(
-                                    text("В моём браузере")
-                                        .font(ty::UI_MEDIUM)
-                                        .color(rgba(p.text_1))
-                                        .a11y_hidden(),
-                                ),
-                        ),
-                )
-                .child(
-                    text(note)
-                        .font(ty::MICRO)
-                        .color(rgba(if s.auth_error.is_some() {
-                            p.accent
-                        } else {
-                            p.text_3
-                        }))
-                        .w_full()
-                        .wrap(),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(12.0)
-                        .center_y()
-                        .child(el().grow(1.0).h(0.5).fill(rgba(p.line_subtle)))
-                        .child(
-                            text("Резервный вход по токену")
-                                .font(ty::MICRO)
-                                .color(rgba(p.text_3)),
-                        )
-                        .child(el().grow(1.0).h(0.5).fill(rgba(p.line_subtle))),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .padding(12.0)
-                        .gap(10.0)
-                        .radius(10.0)
-                        .fill(rgba(p.bg_shell))
-                        .border(0.5, rgba(p.line_subtle))
-                        .child(
-                            text("Значение cookie oauth_token")
-                                .font(ty::CAPTION_MEDIUM)
-                                .color(rgba(p.text_2)),
-                        )
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(8.0)
-                                .center_y()
-                                .child(
-                                    row()
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .h(34.0)
-                                        .px(10.0)
-                                        .center_y()
-                                        .radius(radius::MD)
-                                        .fill(rgba(p.bg_elevated))
-                                        .border(0.5, rgba(p.line_strong))
-                                        .clip_rounded(radius::MD)
-                                        .on_press(|_: &mut State, tx: &mut Tx| {
-                                            tx.focus("auth-oauth-input", false);
-                                        })
-                                        .child(
-                                            secret_input(&s.oauth_input, ty::MONO_DATA)
-                                                .key("auth-oauth-input")
-                                                .label("SoundCloud OAuth токен")
-                                                .grow(1.0)
-                                                .min_w(0.0)
-                                                .color(rgba(p.text_1))
-                                                .placeholder("2-xxxxxx-xxxxxxxx", rgba(p.text_3))
-                                                .on_secret_edit(|s: &mut State| &mut s.oauth_input)
-                                                .on_submit(|s: &mut State, _| s.submit_oauth_token()),
-                                        ),
-                                )
-                                .child(pill_btn(
-                                    p,
-                                    "auth-connect-btn",
-                                    "Подключить",
-                                    false,
-                                    34.0,
-                                    |s| s.submit_oauth_token(),
-                                )),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .padding(10.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(radius::LG)
-                        .fill(rgba(p.bg_elevated))
-                        .border(0.5, rgba(p.line_subtle))
-                        .child(
-                            icon(&icons::LOCK, 14.0)
-                                .color(rgba(p.status_ok))
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            text("oauth_token хранится только в Диспетчере учётных данных Windows.")
-                                .font(ty::MICRO)
-                                .color(rgba(p.text_2))
-                                .grow(1.0)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .center_y()
-                        .child(
-                            text("Для Трендов и Поиска аккаунт не нужен")
-                                .font(ty::MICRO)
-                                .color(rgba(p.text_3)),
-                        )
-                        .child(
-                            el().key("auth-guest-btn")
-                                .role("button")
-                                .label("Продолжить как гость")
-                                .focusable(true)
-                                .px(6.0)
-                                .py(4.0)
-                                .radius(radius::SM)
-                                .hover(rgba(p.bg_hover))
-                                .on_press(|s: &mut State| s.auth_modal_open = false)
-                                .child(
-                                    row()
-                                        .gap(4.0)
-                                        .center_y()
-                                        .child(
-                                            text("Продолжить как гость")
-                                                .font(ty::CAPTION_MEDIUM)
-                                                .color(rgba(p.text_2))
-                                                .a11y_hidden(),
-                                        )
-                                        .child(
-                                            icon(&icons::FORWARD, 13.0)
-                                                .color(rgba(p.text_2))
-                                                .a11y_hidden(),
-                                        ),
-                                ),
-                        ),
-                ),
+                .child(header)
+                .child(body),
         )
 }
 
@@ -7815,32 +9092,98 @@ fn mini_karaoke_panel(s: &State, p: Palette) -> El {
                                 ),
                         );
                     if s.lyrics_run_menu_open {
+                        let sel_installed = if eff_m == 3 {
+                            s.gigaam_installed
+                        } else {
+                            s.whisper_installed
+                        };
+                        let sel_downloading = if eff_m == 3 {
+                            s.gigaam_downloading
+                        } else {
+                            s.whisper_downloading
+                        };
+                        let sel_pct = if eff_m == 3 {
+                            (s.gigaam_dl_progress.clamp(0.0, 1.0) * 100.0).round() as u32
+                        } else {
+                            (s.whisper_dl_progress.clamp(0.0, 1.0) * 100.0).round() as u32
+                        };
+                        let (st_label, st_col, st_bg) = if sel_downloading {
+                            (
+                                format!("Загрузка {sel_pct}%"),
+                                rgba(p.accent),
+                                rgba(p.accent_soft),
+                            )
+                        } else if sel_installed {
+                            (
+                                "Готова".to_owned(),
+                                rgba(p.status_ok),
+                                rgba(p.status_ok.with_alpha(30)),
+                            )
+                        } else {
+                            ("Не скачана".to_owned(), rgba(p.text_3), rgba(p.bg_canvas))
+                        };
                         picker_col = picker_col.child(
                             col()
                                 .key("lyrics-run-opts-menu")
-                                .gap(6.0)
+                                .w(276.0)
+                                .gap(8.0)
                                 .px(10.0)
-                                .py(8.0)
+                                .py(10.0)
                                 .radius(radius::MD)
                                 .fill(rgba(p.bg_elevated))
                                 .border(0.5, rgba(p.line_strong))
                                 .shadow(6.0, 18.0, rgba(p.shadow_dock))
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .justify_between()
+                                        .center_y()
+                                        .child(
+                                            text("Движок и модель")
+                                                .font(ty::MICRO)
+                                                .color(rgba(p.text_2)),
+                                        )
+                                        .child(
+                                            el().px(7.0)
+                                                .py(2.0)
+                                                .radius(radius::SM)
+                                                .fill(st_bg)
+                                                .child(
+                                                    text(st_label)
+                                                        .font(ty::MONO_MICRO)
+                                                        .color(st_col),
+                                                ),
+                                        ),
+                                )
                                 .child(segmented(
                                     p,
                                     "lyrics-run-model",
                                     &["Base", "Small", "Turbo", "GigaAM"],
                                     eff_m as usize,
-                                    56.0,
+                                    60.0,
                                     |s, i| s.lyrics_run_model = Some(i.min(3) as u8),
                                 ))
-                                .child(segmented(
-                                    p,
-                                    "lyrics-run-lang",
-                                    &["Auto", "RU", "EN"],
-                                    eff_l as usize,
-                                    56.0,
-                                    |s, i| s.lyrics_run_lang = Some(i.min(2) as u8),
-                                )),
+                                .child(if eff_m == 3 {
+                                    text("GigaAM лучше распознаёт русский рэп и быструю речь.")
+                                        .font(ty::MICRO)
+                                        .color(rgba(p.text_3))
+                                        .w_full()
+                                        .wrap()
+                                } else {
+                                    row()
+                                        .w_full()
+                                        .justify_between()
+                                        .center_y()
+                                        .child(text("Язык").font(ty::MICRO).color(rgba(p.text_2)))
+                                        .child(segmented(
+                                            p,
+                                            "lyrics-run-lang",
+                                            &["Auto", "RU", "EN"],
+                                            eff_l as usize,
+                                            56.0,
+                                            |s, i| s.lyrics_run_lang = Some(i.min(2) as u8),
+                                        ))
+                                }),
                         );
                     }
                     picker_col
@@ -8002,23 +9345,51 @@ fn mini_karaoke_panel(s: &State, p: Palette) -> El {
                 .center_y()
                 .child(list)
                 .child(
-                    col().h_full().justify_start().child(
-                        el().key("karaoke-expand-btn")
-                            .role("button")
-                            .label("Открыть караоке")
-                            .focusable(true)
-                            .size(26.0, 26.0)
-                            .radius(radius::SM)
-                            .fill(rgba(p.text_1.with_alpha(16)))
-                            .border(0.5, rgba(p.line_subtle))
-                            .center()
-                            .on_press(|s: &mut State| s.karaoke_open = true)
-                            .child(
-                                icon(&icons::EXPAND, 13.0)
-                                    .color(rgba(p.text_1))
-                                    .a11y_hidden(),
-                            ),
-                    ),
+                    col()
+                        .h_full()
+                        .justify_start()
+                        .gap(6.0)
+                        .child(
+                            el().key("karaoke-expand-btn")
+                                .role("button")
+                                .label("Открыть караоке")
+                                .focusable(true)
+                                .size(26.0, 26.0)
+                                .radius(radius::SM)
+                                .fill(rgba(p.text_1.with_alpha(16)))
+                                .border(0.5, rgba(p.line_subtle))
+                                .center()
+                                .on_press(|s: &mut State| s.karaoke_open = true)
+                                .child(
+                                    icon(&icons::EXPAND, 13.0)
+                                        .color(rgba(p.text_1))
+                                        .a11y_hidden(),
+                                ),
+                        )
+                        .child(if !doc.synced {
+                            row()
+                                .key("mini-karaoke-autotime-btn")
+                                .role("button")
+                                .label("Разметить тайминги")
+                                .focusable(true)
+                                .h(26.0)
+                                .px(8.0)
+                                .gap(4.0)
+                                .center_y()
+                                .radius(radius::SM)
+                                .fill(rgba(p.text_1.with_alpha(16)))
+                                .border(0.5, rgba(p.line_subtle))
+                                .hover(rgba(p.bg_hover))
+                                .on_press(|s: &mut State| s.auto_time_current_lyrics())
+                                .child(
+                                    icon(&icons::SPARK, 11.0)
+                                        .color(rgba(p.accent))
+                                        .a11y_hidden(),
+                                )
+                                .child(text("Разметить").font(ty::MICRO).color(rgba(p.text_1)))
+                        } else {
+                            el()
+                        }),
                 )
         }
     }
@@ -8077,7 +9448,7 @@ fn karaoke_overlay(s: &State, p: Palette) -> El {
                         row()
                             .key("karaoke-autotime-btn")
                             .role("button")
-                            .label("Расставить тайминги")
+                            .label("Разметить тайминги")
                             .focusable(true)
                             .h(34.0)
                             .px(12.0)
@@ -8089,7 +9460,12 @@ fn karaoke_overlay(s: &State, p: Palette) -> El {
                             .hover(rgba(p.bg_hover))
                             .on_press(|s: &mut State| s.auto_time_current_lyrics())
                             .child(
-                                text("Тайминги")
+                                icon(&icons::SPARK, 13.0)
+                                    .color(rgba(p.accent))
+                                    .a11y_hidden(),
+                            )
+                            .child(
+                                text("Разметить")
                                     .font(ty::CAPTION_MEDIUM)
                                     .color(rgba(p.text_1)),
                             ),
@@ -8369,6 +9745,28 @@ fn karaoke_overlay(s: &State, p: Palette) -> El {
                         28.0,
                         |s| s.share_current_lrc(),
                     ))
+                    .child(
+                        row()
+                            .key("lyr-delete-cache")
+                            .role("button")
+                            .label("Удалить запись .lrc")
+                            .focusable(true)
+                            .h(28.0)
+                            .px(10.0)
+                            .gap(5.0)
+                            .center_y()
+                            .radius(radius::MD)
+                            .fill(rgba(p.bg_elevated))
+                            .border(0.5, hex_alpha(0xEF4444, 110))
+                            .hover(hex_alpha(0xEF4444, 28))
+                            .on_press(|s: &mut State| s.delete_current_lyrics_cache())
+                            .child(icon(&icons::TRASH, 12.0).color(hex(0xEF4444)).a11y_hidden())
+                            .child(
+                                text("Удалить запись")
+                                    .font(ty::CAPTION_MEDIUM)
+                                    .color(hex(0xEF4444)),
+                            ),
+                    )
                     .child(
                         text(format!("{} стр.", doc.lines.len()))
                             .font(ty::MONO_MICRO)
@@ -8663,7 +10061,8 @@ fn karaoke_overlay(s: &State, p: Palette) -> El {
         .radius(radius::CANVAS)
         .clip_rounded(radius::CANVAS)
         .fill(rgba(p.bg_canvas))
-        .border(0.5, rgba(p.line_subtle));
+        .border(0.5, rgba(p.line_subtle))
+        .motion(motion::SETTLE);
     for layer in hero_bg_layers(s, p, tr.art_hex, pulse, true) {
         root = root.child(layer);
     }
@@ -8681,7 +10080,6 @@ fn karaoke_overlay(s: &State, p: Palette) -> El {
                 .child(cover_card),
         ),
     )
-    .child(player_dock(s, p))
 }
 
 #[cfg(test)]

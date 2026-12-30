@@ -23,7 +23,7 @@ use crate::dsp::{EqBank, EqPreset, soft_limit};
 use crate::fft::{FFT_BANDS, FFT_SIZE, SpectrumAnalyzer};
 
 const RING_CAPACITY_SAMPLES: usize = 48_000 * 2 / 5; // ~200 ms stereo 48 kHz for tight FFT/seek sync
-const FFT_HOP: usize = 256;
+const FFT_HOP: usize = 1024; // ~47 Hz at 48 kHz: smooth spectrum with 4x fewer FFTs than 256.
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -903,7 +903,7 @@ fn run_segmented_playback(
                 .min(total_dur_ms);
             shared.position_ms.store(pos, Ordering::Relaxed);
         } else {
-            thread::sleep(std::time::Duration::from_millis(3));
+            thread::sleep(std::time::Duration::from_millis(12));
         }
     }
 
@@ -1015,7 +1015,7 @@ fn run_playback(
                 Ordering::Relaxed,
             );
         } else {
-            thread::sleep(std::time::Duration::from_millis(3));
+            thread::sleep(std::time::Duration::from_millis(12));
         }
     }
 

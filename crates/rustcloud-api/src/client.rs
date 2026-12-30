@@ -1719,6 +1719,20 @@ impl SoundCloudClient {
         Err(last_err.unwrap_or(ApiError::NotFound))
     }
 
+    /// Fetches IDs of users followed by the authenticated account (`/users/{me.id}/followings`).
+    pub async fn my_followings_ids(&self, limit: usize) -> Result<Vec<u64>> {
+        let me = self.me().await?;
+        let page: SearchResults<User> = self
+            .request_collection(
+                &format!("/users/{}/followings", me.id),
+                paging_query(limit.clamp(1, 200), 0),
+                true,
+                None,
+            )
+            .await?;
+        Ok(page.collection.into_iter().map(|u| u.id).collect())
+    }
+
     /// Follows a user (tries v2 `/users/{me.id}/followings/{id}`, v2 `/me/followings/{id}`, then v1).
     pub async fn follow_user(&self, user_id: u64) -> Result<()> {
         self.set_following(Method::PUT, user_id).await

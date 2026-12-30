@@ -18,8 +18,8 @@ use rustcloud_core::{
     WaveformStyle, parse_lrc, parse_whisper_line,
 };
 use rustcloud_storage::{
-    CacheKind, DEFAULT_CACHE_LIMIT_BYTES, Database, DiskCache, KeyringStore, SecretStore,
-    TrackRecord,
+    CacheKind, DEFAULT_CACHE_LIMIT_BYTES, Database, DiskCache, KeyringStore, OfflineDownload,
+    OfflineStatus, SecretStore, TrackRecord,
 };
 
 use crate::logger;
@@ -36,8 +36,8 @@ const SETTING_LOCAL_PLAYLISTS: &str = "local_playlists";
 const SETTING_LOCAL_PLAYLIST_TRACKS: &str = "local_playlist_tracks";
 const SETTING_LOCAL_LIKED_IDS: &str = "local_liked_track_ids";
 const SETTING_LOCAL_FOLLOWED_IDS: &str = "local_followed_artist_ids";
-const SETTING_LOCAL_REPOSTED_IDS: &str = "local_reposted_track_ids";
 const SETTING_RESUME_POSITIONS: &str = "long_track_resume_positions";
+const SETTING_ONBOARDING_DONE: &str = "onboarding_done";
 const WHISPER_RELEASE_API: &str =
     "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10";
 const SHERPA_RELEASE_API: &str =
@@ -99,7 +99,7 @@ impl WhisperModel {
 }
 /// Reserved ID range for locally persisted playlists so they never collide with SoundCloud IDs.
 pub const LOCAL_PLAYLIST_ID_BASE: u64 = 9_000_000_000_000;
-const FFT_POLL_INTERVAL: Duration = Duration::from_millis(16);
+const FFT_POLL_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz cuts UI/FFT CPU in half.
 // Public guest client_id (not a secret); oauth_token ALWAYS lives exclusively in OS Keyring.
 const SETTING_CLIENT_ID: &str = "client_id";
 
@@ -254,6 +254,22 @@ pub enum BackendCmd {
         track_id: u64,
         waveform_url: Option<String>,
     },
+    LoadFeedMore {
+        req_id: u64,
+        seed_track_id: u64,
+    },
+    PlayFeedPreview {
+        track_id: u64,
+        transcoding_url: Option<String>,
+        ext: String,
+        is_hls: bool,
+        duration_sec: u32,
+        start_ratio: f32,
+        waveform_url: Option<String>,
+    },
+    SeekFeedPreview(f32),
+    ToggleFeedPreview,
+    StopFeedPreview,
     LoadArtwork {
         url: String,
     },
@@ -268,10 +284,12 @@ pub enum BackendCmd {
     ConnectOAuth {
         token: String,
     },
+    ConnectOAuthFromClipboard,
     StartWebViewLogin,
     OpenSystemBrowserSignin,
     DisconnectOAuth,
     SaveDark(bool),
+    CompleteOnboarding,
     SaveWaveform(WaveformStyle),
     SaveCodec(StreamCodec),
     SaveEco(bool),
@@ -360,10 +378,6 @@ pub enum BackendCmd {
         title: String,
         duration_sec: u32,
     },
-    SetRepost {
-        track_id: u64,
-        reposted: bool,
-    },
     DeleteOfflineTrack(u64),
     CopyToClipboard(String),
     OpenExternalUrl(String),
@@ -392,6 +406,11 @@ pub enum BackendCmd {
         doc: LyricsDoc,
     },
     ClearLyricsCache,
+    DeleteLyricsCache {
+        track_id: u64,
+        artist: String,
+        title: String,
+    },
     ClearHistory,
     SetFollowing {
         user_id: u64,
@@ -488,11 +507,8 @@ pub enum BackendEvent {
     LikesLoaded(Vec<UiTrack>),
     LocalLikesLoaded(Vec<UiTrack>),
     HistoryLoaded(Vec<UiTrack>),
-    RepostChanged {
-        track_id: u64,
-        reposted: bool,
-    },
     OfflineListLoaded(Vec<(u64, String, String, u64)>),
+    OfflineTracksLoaded(Vec<UiTrack>),
     ResumePositionsLoaded(std::collections::HashMap<u64, f32>),
     PlaylistsLoaded(Vec<UiPlaylist>),
     HomeShelvesLoaded {
@@ -503,6 +519,10 @@ pub enum BackendEvent {
     OfflineChanged {
         track_id: u64,
         offline: bool,
+    },
+    LikeFallback {
+        track_id: u64,
+        liked: bool,
     },
     AudioState {
         track_id: u64,
@@ -545,6 +565,32 @@ pub enum BackendEvent {
     FollowChanged {
         user_id: u64,
         following: bool,
+    },
+    FollowingsLoaded(Vec<u64>),
+    OnboardingState(bool),
+    Toast {
+        message: String,
+        is_error: bool,
+    },
+    FeedMoreLoaded {
+        req_id: u64,
+        tracks: Vec<UiTrack>,
+    },
+    FeedPreviewWaveform {
+        track_id: u64,
+        bars: Vec<f32>,
+    },
+    FeedPreviewState {
+        track_id: u64,
+        playing: bool,
+        position_secs: f32,
+        duration_secs: f32,
+        finished: bool,
+    },
+    FeedPreviewFft(Box<[f32; FFT_BANDS]>),
+    FeedPreviewComments {
+        track_id: u64,
+        comments: Vec<UiComment>,
     },
     RolesLoaded(std::collections::HashMap<u64, String>),
 }
@@ -928,7 +974,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
             let disk_cache = DiskCache::new(&dir, COVER_CACHE_LIMIT_BYTES.min(DEFAULT_CACHE_LIMIT_BYTES))
                 .ok()
                 .map(std::sync::Arc::new);
-            let artwork_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
+            let artwork_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(10));
             let keyring = KeyringStore::new();
             let Ok(api) = SoundCloudClient::new(DEFAULT_BASE_URL) else {
                 emit(BackendEvent::Status(LiveStatus::Error(
@@ -944,6 +990,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
             });
             let mut active_audio_id: u64 = 0;
             let mut eco_enabled = false;
+            let mut desired_playing = true;
             let play_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let mut active_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
             let (ready_tx, ready_rx) =
@@ -954,10 +1001,24 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
             let (lyrics_save_tx, lyrics_save_rx) = mpsc::channel::<(u64, LyricsDoc)>();
             let (roles_save_tx, roles_save_rx) = mpsc::channel::<String>();
             let (like_fallback_tx, like_fallback_rx) = mpsc::channel::<(u64, bool)>();
+            let (offline_done_tx, offline_done_rx) =
+                mpsc::channel::<(Box<UiTrack>, Option<Vec<u8>>)>();
             let (hydrate_tx, hydrate_rx) =
                 mpsc::channel::<(u64, Vec<rustcloud_api::ApiTrack>)>();
             let mut transcribe_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
             let mut active_duration_ms: u32 = 0;
+
+            // Dedicated lazy AudioEngine for isolated Feed 25s previews (never touches main track/dock/history).
+            let mut feed_audio: Option<AudioEngine> = None;
+            let mut feed_audio_id: u64 = 0;
+            let mut feed_duration_ms: u32 = 0;
+            let mut feed_start_ratio: f32 = 0.45;
+            let feed_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let mut feed_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
+            let (feed_ready_tx, feed_ready_rx) =
+                mpsc::channel::<(u64, u64, String, Vec<u8>, u32, f32)>();
+            let (feed_hls_tx, feed_hls_rx) =
+                mpsc::channel::<(u64, u64, String, HlsSegmentStream, f32)>();
 
             // Small RAM-only hot cache (<= 64 MB, max 4 tracks) so streaming never wears out the user's SSD.
             const RAM_AUDIO_CAP_BYTES: usize = 64 * 1024 * 1024;
@@ -988,6 +1049,67 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                     if let Some(ref d) = db {
                         save_local_like_id(d, tid, liked);
                         emit(BackendEvent::LocalLikesLoaded(load_local_likes(Some(d))));
+                    }
+                    emit(BackendEvent::LikeFallback {
+                        track_id: tid,
+                        liked,
+                    });
+                }
+                while let Ok((track, bytes_opt)) = offline_done_rx.try_recv() {
+                    let Some(ref cache) = disk_cache else {
+                        continue;
+                    };
+                    let off_key = format!("offline:{}", track.id);
+                    if let Some(bytes) = bytes_opt
+                        && cache.put_offline(&off_key, &bytes).is_ok()
+                    {
+                        let byte_len = bytes.len() as u64;
+                        if let Some(ref d) = db {
+                            let mut rec =
+                                TrackRecord::new(TrackId(track.id), &track.title, &track.artist);
+                            rec.artist_id = track.artist_id;
+                            rec.duration_sec = track.duration_sec;
+                            rec.artwork_url = track.artwork_url.clone();
+                            rec.stream_url = track.transcoding_url.clone();
+                            rec.waveform_url = track.waveform_url.clone();
+                            rec.permalink_url = track.permalink_url.clone();
+                            let _ = d.upsert_track(&rec);
+                            let now_ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|v| v.as_secs() as i64)
+                                .unwrap_or(0);
+                            let _ = d.upsert_offline_download(&OfflineDownload {
+                                track_id: TrackId(track.id),
+                                playlist_id: None,
+                                status: OfflineStatus::Completed,
+                                bytes_done: byte_len,
+                                bytes_total: byte_len,
+                                file_path: None,
+                                error: None,
+                                created_at: now_ts,
+                                updated_at: now_ts,
+                            });
+                            emit(BackendEvent::OfflineListLoaded(load_offline_list(Some(d))));
+                            emit(BackendEvent::OfflineTracksLoaded(load_offline_tracks(
+                                Some(d),
+                            )));
+                        }
+                        emit(BackendEvent::OfflineChanged {
+                            track_id: track.id,
+                            offline: true,
+                        });
+                        emit(BackendEvent::Toast {
+                            message: "Трек скачан в офлайн".to_owned(),
+                            is_error: false,
+                        });
+                    } else {
+                        emit(BackendEvent::Toast {
+                            message: "Не удалось сохранить трек офлайн".to_owned(),
+                            is_error: true,
+                        });
+                        emit(BackendEvent::Status(LiveStatus::Error(
+                            "не удалось сохранить офлайн".to_owned(),
+                        )));
                     }
                 }
 
@@ -1053,9 +1175,12 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                     preview_audio_id = 0;
                     match audio.play_segmented_hls(hls_stream, Some(&ext)) {
                         Ok(()) => {
+                            if !desired_playing {
+                                audio.pause();
+                            }
                             emit(BackendEvent::AudioState {
                                 track_id: tid,
-                                playing: true,
+                                playing: desired_playing,
                                 position_secs: 0.0,
                                 duration_secs: dur_ms as f32 / 1000.0,
                                 finished: false,
@@ -1107,9 +1232,12 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                             .play_preview_bytes_with_duration(bytes, Some(&ext), dur_ms)
                             .is_ok()
                         {
+                            if !desired_playing {
+                                audio.pause();
+                            }
                             emit(BackendEvent::AudioState {
                                 track_id: tid,
-                                playing: true,
+                                playing: desired_playing,
                                 position_secs: 0.0,
                                 duration_secs: dur_ms as f32 / 1000.0,
                                 finished: false,
@@ -1122,9 +1250,12 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                     active_duration_ms = dur_ms;
                     match audio.play_bytes_with_duration(bytes, Some(&ext), dur_ms) {
                         Ok(()) => {
+                            if !desired_playing {
+                                audio.pause();
+                            }
                             emit(BackendEvent::AudioState {
                                 track_id: tid,
-                                playing: true,
+                                playing: desired_playing,
                                 position_secs: 0.0,
                                 duration_secs: dur_ms as f32 / 1000.0,
                                 finished: false,
@@ -1139,9 +1270,63 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                     }
                 }
 
+                // Drain isolated Feed preview streams (HLS or progressive bytes) — never touches main player.
+                while let Ok((gen_id, tid, ext, hls_stream, start_r)) = feed_hls_rx.try_recv() {
+                    if gen_id != feed_gen.load(std::sync::atomic::Ordering::Acquire) {
+                        continue;
+                    }
+                    let dur_ms = hls_stream.duration_ms;
+                    feed_audio_id = tid;
+                    feed_duration_ms = dur_ms;
+                    feed_start_ratio = start_r;
+                    let fa = feed_audio.get_or_insert_with(AudioEngine::new);
+                    if let Ok(()) = fa.play_segmented_hls(hls_stream, Some(&ext)) {
+                        if start_r > 0.01 {
+                            fa.seek(start_r.clamp(0.0, 0.96));
+                        }
+                        let dur_s = dur_ms as f32 / 1000.0;
+                        emit(BackendEvent::FeedPreviewState {
+                            track_id: tid,
+                            playing: true,
+                            position_secs: start_r * dur_s,
+                            duration_secs: dur_s,
+                            finished: false,
+                        });
+                    }
+                }
+                while let Ok((gen_id, tid, ext, bytes, dur_ms, start_r)) = feed_ready_rx.try_recv() {
+                    if gen_id != feed_gen.load(std::sync::atomic::Ordering::Acquire) {
+                        continue;
+                    }
+                    feed_audio_id = tid;
+                    feed_duration_ms = dur_ms;
+                    feed_start_ratio = start_r;
+                    let fa = feed_audio.get_or_insert_with(AudioEngine::new);
+                    if let Ok(()) = fa.play_bytes_with_duration(bytes, Some(&ext), dur_ms) {
+                        if start_r > 0.01 {
+                            fa.seek(start_r.clamp(0.0, 0.96));
+                        }
+                        let dur_s = dur_ms as f32 / 1000.0;
+                        emit(BackendEvent::FeedPreviewState {
+                            track_id: tid,
+                            playing: true,
+                            position_secs: start_r * dur_s,
+                            duration_secs: dur_s,
+                            finished: false,
+                        });
+                    }
+                }
+
                 let snap = audio.snapshot();
+                let feed_snap = feed_audio.as_ref().map(|fa| fa.snapshot());
+                let feed_active = feed_audio_id != 0
+                    && feed_snap
+                        .as_ref()
+                        .is_some_and(|s| s.playing || s.finished);
                 let cmd = if (snap.playing || snap.finished) && active_audio_id != 0
                     || active_cancel.is_some()
+                    || feed_active
+                    || feed_cancel.is_some()
                 {
                     match cmd_rx.recv_timeout(FFT_POLL_INTERVAL) {
                         Ok(cmd) => cmd,
@@ -1166,6 +1351,37 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                     emit(BackendEvent::AudioFft(Box::new(next.fft_bands)));
                                 }
                             }
+                            if feed_active
+                                && let Some(ref mut fa) = feed_audio
+                            {
+                                let fnext = fa.snapshot();
+                                let mut fdone = fa.take_finished();
+                                let fdur = fnext
+                                    .duration_secs
+                                    .max(feed_duration_ms as f32 / 1000.0);
+                                let end_sec = if fdur >= 35.0 {
+                                    (feed_start_ratio * fdur + 25.0).min(fdur)
+                                } else {
+                                    fdur
+                                };
+                                if fdur > 1.0 && fnext.position_secs >= end_sec {
+                                    fa.stop();
+                                    fdone = true;
+                                }
+                                emit(BackendEvent::FeedPreviewState {
+                                    track_id: feed_audio_id,
+                                    playing: fnext.playing && !fdone,
+                                    position_secs: fnext.position_secs,
+                                    duration_secs: fdur,
+                                    finished: fdone,
+                                });
+                                if fnext.playing && !fdone && !eco_enabled {
+                                    emit(BackendEvent::FeedPreviewFft(Box::new(fnext.fft_bands)));
+                                }
+                                if fdone {
+                                    feed_audio_id = 0;
+                                }
+                            }
                             continue;
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -1179,6 +1395,43 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                 match cmd {
                     BackendCmd::Bootstrap => {
                         if let Some(ref db) = db {
+                            let explicit_onb =
+                                db.get_setting::<bool>(SETTING_ONBOARDING_DONE).ok().flatten();
+                            let onboarding_done = if let Some(done) = explicit_onb {
+                                done
+                            } else {
+                                // Existing users upgrading from <= v0.1.5 already have prefs,
+                                // history, likes, or a stored keyring token — never re-show onboarding.
+                                let has_prior_prefs = db
+                                    .get_setting::<bool>(SETTING_DARK)
+                                    .ok()
+                                    .flatten()
+                                    .is_some()
+                                    || db
+                                        .get_setting::<String>(SETTING_WAVEFORM)
+                                        .ok()
+                                        .flatten()
+                                        .is_some()
+                                    || db
+                                        .get_setting::<String>(SETTING_CODEC)
+                                        .ok()
+                                        .flatten()
+                                        .is_some()
+                                    || !db.history(1).unwrap_or_default().is_empty()
+                                    || !load_local_likes(Some(db)).is_empty()
+                                    || keyring
+                                        .get_oauth_token()
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|t| !t.trim().is_empty());
+                                if has_prior_prefs {
+                                    let _ = db.set_setting(SETTING_ONBOARDING_DONE, &true);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            emit(BackendEvent::OnboardingState(onboarding_done));
                             let dark = db
                                 .get_setting::<bool>(SETTING_DARK)
                                 .ok()
@@ -1296,18 +1549,10 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                     following: true,
                                 });
                             }
-                            let local_reposts: Vec<u64> = db
-                                .get_setting::<Vec<u64>>(SETTING_LOCAL_REPOSTED_IDS)
-                                .ok()
-                                .flatten()
-                                .unwrap_or_default();
-                            for tid in local_reposts {
-                                emit(BackendEvent::RepostChanged {
-                                    track_id: tid,
-                                    reposted: true,
-                                });
-                            }
                             emit(BackendEvent::OfflineListLoaded(load_offline_list(Some(db))));
+                            emit(BackendEvent::OfflineTracksLoaded(load_offline_tracks(
+                                Some(db),
+                            )));
                             let resumes: std::collections::HashMap<u64, f32> = db
                                 .get_setting(SETTING_RESUME_POSITIONS)
                                 .ok()
@@ -1399,6 +1644,9 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                         error: None,
                                     });
                                     emit(BackendEvent::ProfileLoaded(profile));
+                                    if let Ok(fids) = rt.block_on(api.my_followings_ids(200)) {
+                                        emit(BackendEvent::FollowingsLoaded(fids));
+                                    }
                                     load_user_library(&rt, &api, db.as_ref(), &emit);
                                     load_home_shelves(
                                         &rt,
@@ -1565,6 +1813,241 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                             comments,
                         });
                     }
+                    BackendCmd::LoadFeedMore {
+                        req_id,
+                        seed_track_id,
+                    } => {
+                        let api_clone = api.clone();
+                        let emit_clone = emit.clone();
+                        rt.spawn(async move {
+                            let tracks = match api_clone.related_tracks(seed_track_id, 20).await {
+                                Ok(raw) => raw
+                                    .iter()
+                                    .filter(|t| t.is_playable() && t.id != seed_track_id)
+                                    .enumerate()
+                                    .map(|(i, t)| map_api_track(i, t, false))
+                                    .collect(),
+                                Err(_) => Vec::new(),
+                            };
+                            emit_clone(BackendEvent::FeedMoreLoaded { req_id, tracks });
+                        });
+                    }
+                    BackendCmd::PlayFeedPreview {
+                        track_id,
+                        transcoding_url,
+                        ext,
+                        is_hls,
+                        duration_sec,
+                        start_ratio,
+                        waveform_url,
+                    } => {
+                        if let Some(prev) = feed_cancel.take() {
+                            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let my_gen =
+                            feed_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                        let dur_ms = duration_sec.saturating_mul(1000);
+                        feed_audio_id = track_id;
+                        feed_duration_ms = dur_ms;
+                        feed_start_ratio = start_ratio;
+                        if let Some(ref mut fa) = feed_audio {
+                            fa.stop();
+                        }
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        feed_cancel = Some(std::sync::Arc::clone(&cancel));
+                        let api_wf = api.clone();
+                        let emit_wf = emit.clone();
+                        let cancel_wf = std::sync::Arc::clone(&cancel);
+                        let gen_wf = std::sync::Arc::clone(&feed_gen);
+                        if let Some(wurl) = waveform_url {
+                            rt.spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                if cancel_wf.load(std::sync::atomic::Ordering::Relaxed)
+                                    || my_gen != gen_wf.load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    return;
+                                }
+                                if let Ok(wf) = api_wf.fetch_waveform(&wurl).await
+                                    && my_gen == gen_wf.load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    let bars = normalize_waveform(&wf.samples, 120);
+                                    if !bars.is_empty() {
+                                        emit_wf(BackendEvent::FeedPreviewWaveform {
+                                            track_id,
+                                            bars,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        let api_cm = api.clone();
+                        let emit_cm = emit.clone();
+                        let cancel_cm = std::sync::Arc::clone(&cancel);
+                        let gen_cm = std::sync::Arc::clone(&feed_gen);
+                        rt.spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(180)).await;
+                            if cancel_cm.load(std::sync::atomic::Ordering::Relaxed)
+                                || my_gen != gen_cm.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                return;
+                            }
+                            if let Ok(page) = api_cm.track_comments(track_id, 25).await
+                                && my_gen == gen_cm.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                let comments: Vec<UiComment> = page
+                                    .collection
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, c)| map_api_comment(i, c))
+                                    .collect();
+                                emit_cm(BackendEvent::FeedPreviewComments {
+                                    track_id,
+                                    comments,
+                                });
+                            }
+                        });
+                        let Some(tc_url) = transcoding_url else {
+                            continue;
+                        };
+                        let api_clone = api.clone();
+                        let gen_clone = std::sync::Arc::clone(&feed_gen);
+                        let hls_tx = feed_hls_tx.clone();
+                        let ready_tx = feed_ready_tx.clone();
+                        let rt_handle = rt.handle().clone();
+                        rt.spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(140)).await;
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed)
+                                || my_gen != gen_clone.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                return;
+                            }
+                            let stream = match api_clone.resolve_stream_url(&tc_url).await {
+                                Ok(s) => s,
+                                Err(_) => return,
+                            };
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed)
+                                || my_gen != gen_clone.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                return;
+                            }
+                            if is_hls || stream.url.contains(".m3u8") {
+                                if let Ok((init_url, seg_urls, seg_durs_ms)) =
+                                    api_clone.fetch_hls_manifest_timed(&stream.url).await
+                                    && !seg_urls.is_empty()
+                                {
+                                    let init_bytes = match init_url {
+                                        Some(u) => api_clone.fetch_bytes(&u).await.ok(),
+                                        None => None,
+                                    };
+                                    if cancel.load(std::sync::atomic::Ordering::Relaxed)
+                                        || my_gen
+                                            != gen_clone.load(std::sync::atomic::Ordering::Acquire)
+                                    {
+                                        return;
+                                    }
+                                    type FeedRing = std::sync::Arc<
+                                        std::sync::Mutex<
+                                            std::collections::VecDeque<(usize, Vec<u8>)>,
+                                        >,
+                                    >;
+                                    let ring: FeedRing = std::sync::Arc::new(std::sync::Mutex::new(
+                                        std::collections::VecDeque::with_capacity(8),
+                                    ));
+                                    let total_segments = seg_urls.len();
+                                    let urls = std::sync::Arc::new(seg_urls);
+                                    let api_seg = api_clone.clone();
+                                    let cancel_seg = std::sync::Arc::clone(&cancel);
+                                    let fetch_fn = move |idx: usize| -> Option<Vec<u8>> {
+                                        if idx >= total_segments
+                                            || cancel_seg.load(std::sync::atomic::Ordering::Relaxed)
+                                        {
+                                            return None;
+                                        }
+                                        if let Ok(g) = ring.lock()
+                                            && let Some((_, b)) = g.iter().find(|(i, _)| *i == idx)
+                                        {
+                                            return Some(b.clone());
+                                        }
+                                        let bytes = rt_handle
+                                            .block_on(api_seg.fetch_bytes(&urls[idx]))
+                                            .ok()?;
+                                        if let Ok(mut g) = ring.lock() {
+                                            while g.len() >= 8 {
+                                                g.pop_front();
+                                            }
+                                            g.push_back((idx, bytes.clone()));
+                                        }
+                                        Some(bytes)
+                                    };
+                                    let _ = hls_tx.send((
+                                        my_gen,
+                                        track_id,
+                                        ext,
+                                        HlsSegmentStream {
+                                            init_bytes,
+                                            total_segments,
+                                            duration_ms: dur_ms,
+                                            segment_durations_ms: seg_durs_ms,
+                                            fetch: Box::new(fetch_fn),
+                                        },
+                                        start_ratio,
+                                    ));
+                                }
+                            } else if let Ok(bytes) = api_clone.fetch_bytes(&stream.url).await {
+                                let _ = ready_tx.send((
+                                    my_gen,
+                                    track_id,
+                                    ext,
+                                    bytes,
+                                    dur_ms,
+                                    start_ratio,
+                                ));
+                            }
+                        });
+                    }
+                    BackendCmd::SeekFeedPreview(secs) => {
+                        if let Some(ref mut fa) = feed_audio {
+                            let dur = (feed_duration_ms as f32 / 1000.0).max(1.0);
+                            let (min_s, max_s) = if dur >= 35.0 {
+                                let lo = (feed_start_ratio * dur).clamp(0.0, dur - 1.0);
+                                let hi = (lo + 25.0).min(dur - 0.5).max(lo);
+                                (lo, hi)
+                            } else {
+                                (0.0, (dur - 0.5).max(0.0))
+                            };
+                            let clamped = secs.clamp(min_s, max_s);
+                            fa.seek((clamped / dur).clamp(0.0, 0.98));
+                        }
+                    }
+                    BackendCmd::ToggleFeedPreview => {
+                        if let Some(ref mut fa) = feed_audio {
+                            let snap = fa.snapshot();
+                            if snap.playing {
+                                fa.pause();
+                            } else {
+                                fa.resume();
+                            }
+                            emit(BackendEvent::FeedPreviewState {
+                                track_id: feed_audio_id,
+                                playing: !snap.playing,
+                                position_secs: snap.position_secs,
+                                duration_secs: snap
+                                    .duration_secs
+                                    .max(feed_duration_ms as f32 / 1000.0),
+                                finished: false,
+                            });
+                        }
+                    }
+                    BackendCmd::StopFeedPreview => {
+                        if let Some(prev) = feed_cancel.take() {
+                            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        feed_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        feed_audio_id = 0;
+                        if let Some(ref mut fa) = feed_audio {
+                            fa.stop();
+                        }
+                    }
                     BackendCmd::LoadArtwork { url } => {
                         let api_clone = api.clone();
                         let cache_clone = disk_cache.clone();
@@ -1609,6 +2092,22 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                         {
                             continue;
                         }
+                        let api_cm = api.clone();
+                        let emit_cm = emit.clone();
+                        rt.spawn(async move {
+                            if let Ok(page) = api_cm.track_comments(track_id, 25).await {
+                                let comments: Vec<UiComment> = page
+                                    .collection
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, c)| map_api_comment(i, c))
+                                    .collect();
+                                emit_cm(BackendEvent::FeedPreviewComments {
+                                    track_id,
+                                    comments,
+                                });
+                            }
+                        });
                         let Some(tc_url) = transcoding_url else {
                             continue;
                         };
@@ -1654,17 +2153,67 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                             .ok()
                             .and_then(|p| p.parent().map(|dir| dir.join("rustcloud-auth.exe")));
                         let Some(path) = helper_path.filter(|p| p.exists()) else {
-                            // Fallback cleanly to the system browser when helper binary isn't built yet.
-                            #[cfg(target_os = "windows")]
-                            let _ = std::process::Command::new("rundll32")
-                                .args(["url.dll,FileProtocolHandler", "https://soundcloud.com/signin"])
-                                .spawn();
-                            emit(BackendEvent::AuthStatus {
-                                username: None,
-                                error: Some(
-                                    "Окно входа недоступно — откройте SoundCloud в браузере и вставьте токен.".to_owned(),
-                                ),
-                            });
+                            // Auto-repair missing `rustcloud-auth.exe` (e.g. after updating from v0.1.4).
+                            if let Some(target_path) = std::env::current_exe()
+                                .ok()
+                                .and_then(|p| p.parent().map(|d| d.join("rustcloud-auth.exe")))
+                            {
+                                let emit_dl = emit.clone();
+                                emit_dl(BackendEvent::Toast {
+                                    message: "Докачиваем окно входа…".to_owned(),
+                                    is_error: false,
+                                });
+                                std::thread::spawn(move || {
+                                    let tmp_dir = std::env::temp_dir().join("rustcloud-auth-repair");
+                                    let zip_path = tmp_dir.join("rustcloud-win-x64.zip");
+                                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                                    let _ = std::fs::create_dir_all(&tmp_dir);
+                                    let script = format!(
+                                        "$ProgressPreference='SilentlyContinue'; \
+                                         Invoke-WebRequest -Uri 'https://github.com/rustcloud-app/RustCloud/releases/latest/download/rustcloud-win-x64.zip' -OutFile '{}' -UseBasicParsing; \
+                                         Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force; \
+                                         Copy-Item -LiteralPath '{}' -Destination '{}' -Force",
+                                        zip_path.display().to_string().replace('\'', "''"),
+                                        zip_path.display().to_string().replace('\'', "''"),
+                                        tmp_dir.display().to_string().replace('\'', "''"),
+                                        tmp_dir
+                                            .join("rustcloud-auth.exe")
+                                            .display()
+                                            .to_string()
+                                            .replace('\'', "''"),
+                                        target_path.display().to_string().replace('\'', "''"),
+                                    );
+                                    let mut ps = std::process::Command::new("powershell");
+                                    hide_console(&mut ps);
+                                    let ok = ps
+                                        .args(["-NoProfile", "-Command", &script])
+                                        .status()
+                                        .is_ok_and(|s| s.success() && target_path.exists());
+                                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                                    if ok {
+                                        emit_dl(BackendEvent::Toast {
+                                            message: "Окно входа установлено — нажмите снова".to_owned(),
+                                            is_error: false,
+                                        });
+                                    } else {
+                                        emit_dl(BackendEvent::AuthStatus {
+                                            username: None,
+                                            error: Some(
+                                                "Не удалось докачать rustcloud-auth.exe — скачайте свежий ZIP с GitHub или вставьте токен."
+                                                    .to_owned(),
+                                            ),
+                                        });
+                                    }
+                                });
+                            } else {
+                                emit(BackendEvent::AuthStatus {
+                                    username: None,
+                                    error: Some(
+                                        "Окно входа недоступно — скачайте свежий ZIP с GitHub или вставьте токен."
+                                            .to_owned(),
+                                    ),
+                                });
+                            }
                             continue;
                         };
                         let tx_back = cmd_tx_self.clone();
@@ -1731,6 +2280,13 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                     });
                                     // Immediately populate sidebar profile mini-widget without restart.
                                     emit(BackendEvent::ProfileLoaded(map_api_profile(&me)));
+                                    if let Ok(fids) = rt.block_on(api.my_followings_ids(200)) {
+                                        emit(BackendEvent::FollowingsLoaded(fids));
+                                    }
+                                    emit(BackendEvent::Toast {
+                                        message: format!("Вход выполнен: @{}", me.username),
+                                        is_error: false,
+                                    });
                                     load_user_library(&rt, &api, db.as_ref(), &emit);
                                     load_home_shelves(
                                         &rt,
@@ -1761,6 +2317,11 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                     BackendCmd::SaveDark(dark) => {
                         if let Some(ref db) = db {
                             let _ = db.set_setting(SETTING_DARK, &dark);
+                        }
+                    }
+                    BackendCmd::CompleteOnboarding => {
+                        if let Some(ref db) = db {
+                            let _ = db.set_setting(SETTING_ONBOARDING_DONE, &true);
                         }
                     }
                     BackendCmd::SaveWaveform(mode) => {
@@ -1798,6 +2359,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                         }
                     }
                     BackendCmd::SetPlaying(playing) => {
+                        desired_playing = playing;
                         if playing {
                             audio.resume();
                         } else {
@@ -1830,6 +2392,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                             prev.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         let my_gen = play_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                        desired_playing = true;
                         let dur_ms = duration_sec.saturating_mul(1000);
                         active_audio_id = track_id;
                         active_duration_ms = dur_ms;
@@ -1932,7 +2495,9 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                         {
                                             return;
                                         }
-                                        // Bounded ring buffer of at most 6 segments (~1.2 MB RAM, 0 SSD writes).
+                                        // Bounded ring buffer of at most 16 segments (~3.2 MB RAM, 0 SSD writes)
+                                        // so scrubbing across typical 2-3 min tracks hits RAM instead of re-downloading.
+                                        const HLS_RING_CAP: usize = 16;
                                         type SegmentRing = std::sync::Arc<
                                             std::sync::Mutex<
                                                 std::collections::VecDeque<(usize, Vec<u8>)>,
@@ -1940,7 +2505,9 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                         >;
                                         let ring: SegmentRing = std::sync::Arc::new(
                                             std::sync::Mutex::new(
-                                                std::collections::VecDeque::with_capacity(6),
+                                                std::collections::VecDeque::with_capacity(
+                                                    HLS_RING_CAP,
+                                                ),
                                             ),
                                         );
                                         let total_segments = seg_urls.len();
@@ -1978,7 +2545,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                                                 && let Ok(mut g) = r_ref.lock()
                                                                 && !g.iter().any(|(i, _)| *i == next)
                                                             {
-                                                                while g.len() >= 6 {
+                                                                while g.len() >= HLS_RING_CAP {
                                                                     g.pop_front();
                                                                 }
                                                                 g.push_back((next, bytes));
@@ -1993,7 +2560,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                                 .block_on(api_seg.fetch_bytes(&url))
                                                 .ok()?;
                                             if let Ok(mut g) = ring.lock() {
-                                                while g.len() >= 6 {
+                                                while g.len() >= HLS_RING_CAP {
                                                     g.pop_front();
                                                 }
                                                 g.push_back((idx, bytes.clone()));
@@ -2012,7 +2579,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                                         && let Ok(mut g) = r_ref.lock()
                                                         && !g.iter().any(|(i, _)| *i == next)
                                                     {
-                                                        while g.len() >= 6 {
+                                                        while g.len() >= HLS_RING_CAP {
                                                             g.pop_front();
                                                         }
                                                         g.push_back((next, b));
@@ -2024,7 +2591,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                         logger::log_info(
                                             "stream",
                                             &format!(
-                                                "streaming HLS track {track_id} ({ext}, {total_segments} segs, ring<=6, dur={}ms)",
+                                                "streaming HLS track {track_id} ({ext}, {total_segments} segs, ring<={HLS_RING_CAP}, dur={}ms)",
                                                 dur_ms
                                             ),
                                         );
@@ -2121,39 +2688,45 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                         let off_key = format!("offline:{}", track.id);
                         if cache.contains_offline(&off_key).unwrap_or(false) {
                             let _ = cache.remove_offline(&off_key);
+                            if let Some(ref d) = db {
+                                let _ = d.delete_offline_download(TrackId(track.id));
+                                emit(BackendEvent::OfflineListLoaded(load_offline_list(Some(d))));
+                                emit(BackendEvent::OfflineTracksLoaded(load_offline_tracks(
+                                    Some(d),
+                                )));
+                            }
                             emit(BackendEvent::OfflineChanged {
                                 track_id: track.id,
                                 offline: false,
                             });
+                            emit(BackendEvent::Toast {
+                                message: "Трек удалён из офлайна".to_owned(),
+                                is_error: false,
+                            });
                             continue;
                         }
                         let cache_key = format!("audio:{}", track.id);
-                        let bytes_opt = if let Some(b) = cache.get(&cache_key).ok().flatten() {
-                            Some(b)
-                        } else if let Some(ref tc_url) = track.transcoding_url {
-                            rt.block_on(api.resolve_stream_url(tc_url))
-                                .ok()
-                                .and_then(|stream| {
-                                    if track.is_hls || stream.url.contains(".m3u8") {
-                                        rt.block_on(api.fetch_hls_audio(&stream.url)).ok()
-                                    } else {
-                                        rt.block_on(api.fetch_bytes(&stream.url)).ok()
+                        if let Some(bytes) = cache.get(&cache_key).ok().flatten() {
+                            let _ = offline_done_tx.send((track, Some(bytes)));
+                        } else if let Some(tc_url) = track.transcoding_url.clone() {
+                            let api_clone = api.clone();
+                            let off_tx = offline_done_tx.clone();
+                            let is_hls = track.is_hls;
+                            rt.spawn(async move {
+                                let bytes_opt = match api_clone.resolve_stream_url(&tc_url).await {
+                                    Ok(stream) => {
+                                        if is_hls || stream.url.contains(".m3u8") {
+                                            api_clone.fetch_hls_audio(&stream.url).await.ok()
+                                        } else {
+                                            api_clone.fetch_bytes(&stream.url).await.ok()
+                                        }
                                     }
-                                })
-                        } else {
-                            None
-                        };
-                        if let Some(bytes) = bytes_opt
-                            && cache.put_offline(&off_key, &bytes).is_ok()
-                        {
-                            emit(BackendEvent::OfflineChanged {
-                                track_id: track.id,
-                                offline: true,
+                                    Err(_) => None,
+                                };
+                                let _ = off_tx.send((track, bytes_opt));
                             });
                         } else {
-                            emit(BackendEvent::Status(LiveStatus::Error(
-                                "не удалось сохранить офлайн".to_owned(),
-                            )));
+                            let _ = offline_done_tx.send((track, None));
                         }
                     }
                     BackendCmd::SetLiked { track, liked } => {
@@ -2168,7 +2741,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                             rec.permalink_url = track.permalink_url;
                             let _ = db.upsert_track(&rec);
                             let _ = db.set_liked(TrackId(track.id), liked, 0);
-                            if !api.has_oauth_token() {
+                            if !api.has_oauth_token() || !liked {
                                 save_local_like_id(db, track.id, liked);
                                 emit(BackendEvent::LocalLikesLoaded(load_local_likes(Some(db))));
                             }
@@ -2467,6 +3040,25 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                         }
                         emit(BackendEvent::LyricsCacheCleared);
                     }
+                    BackendCmd::DeleteLyricsCache {
+                        track_id,
+                        artist,
+                        title,
+                    } => {
+                        if let Some(ref d) = db {
+                            let _ = d.delete_lyrics(TrackId(track_id));
+                        }
+                        let file_path = dir.join("lyrics").join(lrc_filename(&artist, &title));
+                        let _ = std::fs::remove_file(&file_path);
+                        emit(BackendEvent::LyricsUpdated {
+                            track_id,
+                            status: LyricsStatus::NotFound,
+                        });
+                        emit(BackendEvent::Toast {
+                            message: "Кэш .lrc удалён".to_owned(),
+                            is_error: false,
+                        });
+                    }
                     BackendCmd::ClearHistory => {
                         if let Some(ref d) = db {
                             let _ = d.clear_history();
@@ -2522,6 +3114,42 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                             });
                         }
                     }
+                    BackendCmd::ConnectOAuthFromClipboard => {
+                        #[cfg(target_os = "windows")]
+                        let raw = {
+                            let mut cmd = std::process::Command::new("powershell");
+                            hide_console(&mut cmd);
+                            cmd.args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+                                .stderr(std::process::Stdio::null())
+                                .output()
+                                .ok()
+                                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                                .unwrap_or_default()
+                        };
+                        #[cfg(not(target_os = "windows"))]
+                        let raw = String::new();
+                        let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+                        let cleaned = trimmed
+                            .strip_prefix("oauth_token=")
+                            .unwrap_or(trimmed)
+                            .trim()
+                            .to_owned();
+                        if cleaned.is_empty() {
+                            emit(BackendEvent::AuthStatus {
+                                username: None,
+                                error: Some("Буфер обмена пуст — скопируйте oauth_token.".to_owned()),
+                            });
+                            continue;
+                        }
+                        if cleaned.len() < 12 || cleaned.chars().any(char::is_whitespace) {
+                            emit(BackendEvent::AuthStatus {
+                                username: None,
+                                error: Some("В буфере не похоже на oauth_token (ожидается 2-...).".to_owned()),
+                            });
+                            continue;
+                        }
+                        let _ = cmd_tx_self.send(BackendCmd::ConnectOAuth { token: cleaned });
+                    }
                     BackendCmd::ExportLyrics {
                         artist,
                         title,
@@ -2529,6 +3157,7 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                     } => {
                         let out_dir = dir.join("lyrics");
                         let file_name = lrc_filename(&artist, &title);
+                        let emit_clone = emit.clone();
                         std::thread::spawn(move || {
                             let _ = std::fs::create_dir_all(&out_dir);
                             let Some(path) = pick_lrc_dialog(true, &out_dir, Some(&file_name))
@@ -2539,16 +3168,26 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                             let res = std::fs::write(&tmp, raw_lrc.as_bytes())
                                 .and_then(|()| std::fs::rename(&tmp, &path));
                             match res {
-                                Ok(()) => logger::log_info(
-                                    "lyrics",
-                                    &format!("exported lyrics to {}", path.display()),
-                                ),
+                                Ok(()) => {
+                                    logger::log_info(
+                                        "lyrics",
+                                        &format!("exported lyrics to {}", path.display()),
+                                    );
+                                    emit_clone(BackendEvent::Toast {
+                                        message: "Файл .lrc экспортирован".to_owned(),
+                                        is_error: false,
+                                    });
+                                }
                                 Err(err) => {
                                     let _ = std::fs::remove_file(&tmp);
                                     logger::log_error(
                                         "lyrics",
                                         &format!("export failed for {}: {err}", path.display()),
                                     );
+                                    emit_clone(BackendEvent::Toast {
+                                        message: "Не удалось сохранить .lrc".to_owned(),
+                                        is_error: true,
+                                    });
                                 }
                             }
                         });
@@ -2600,6 +3239,10 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                         track_id,
                                         status: LyricsStatus::Ready(doc),
                                     });
+                                    emit_clone(BackendEvent::Toast {
+                                        message: "Текст .lrc импортирован".to_owned(),
+                                        is_error: false,
+                                    });
                                     logger::log_info(
                                         "lyrics",
                                         &format!("imported lyrics from {}", path.display()),
@@ -2611,42 +3254,6 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                                 ),
                             }
                         });
-                    }
-                    BackendCmd::SetRepost { track_id, reposted } => {
-                        if let Some(ref d) = db {
-                            let mut ids = d
-                                .get_setting::<Vec<u64>>(SETTING_LOCAL_REPOSTED_IDS)
-                                .ok()
-                                .flatten()
-                                .unwrap_or_default();
-                            if reposted {
-                                if !ids.contains(&track_id) {
-                                    ids.push(track_id);
-                                }
-                            } else {
-                                ids.retain(|&id| id != track_id);
-                            }
-                            let _ = d.set_setting(SETTING_LOCAL_REPOSTED_IDS, &ids);
-                        }
-                        emit(BackendEvent::RepostChanged { track_id, reposted });
-                        if api.has_oauth_token() {
-                            let api_clone = api.clone();
-                            rt.spawn(async move {
-                                let res = if reposted {
-                                    api_clone.repost_track(track_id).await
-                                } else {
-                                    api_clone.unrepost_track(track_id).await
-                                };
-                                if let Err(err) = res {
-                                    logger::log_error(
-                                        "repost",
-                                        &format!(
-                                            "repost failed for {track_id} (kept locally): {err}"
-                                        ),
-                                    );
-                                }
-                            });
-                        }
                     }
                     BackendCmd::DownloadWhisper(model) => {
                         let models_dir = dir.join("models");
@@ -3264,6 +3871,9 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                         }
                     }
                     BackendCmd::DeleteOfflineTrack(track_id) => {
+                        if let Some(ref cache) = disk_cache {
+                            let _ = cache.remove_offline(&format!("offline:{track_id}"));
+                        }
                         if let Some(ref d) = db {
                             if let Ok(Some(rec)) = d.get_offline_download(TrackId(track_id))
                                 && let Some(path) = rec.file_path
@@ -3272,7 +3882,14 @@ pub fn spawn_backend(wake: Waker) -> BackendHandle {
                             }
                             let _ = d.delete_offline_download(TrackId(track_id));
                             emit(BackendEvent::OfflineListLoaded(load_offline_list(Some(d))));
+                            emit(BackendEvent::OfflineTracksLoaded(load_offline_tracks(
+                                Some(d),
+                            )));
                         }
+                        emit(BackendEvent::OfflineChanged {
+                            track_id,
+                            offline: false,
+                        });
                         emit(BackendEvent::StorageStatsLoaded(collect_storage_stats(
                             disk_cache.as_deref(),
                         )));
@@ -3974,6 +4591,23 @@ fn load_offline_list(db: Option<&Database>) -> Vec<(u64, String, String, u64)> {
             (rec.track_id.0, title, artist, size)
         })
         .collect()
+}
+
+fn load_offline_tracks(db: Option<&Database>) -> Vec<UiTrack> {
+    let Some(db) = db else {
+        return Vec::new();
+    };
+    let ids: Vec<u64> = db
+        .list_offline_downloads()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|rec| rec.track_id.0)
+        .collect();
+    let mut tracks = load_tracks_by_ids(Some(db), ids, false);
+    for t in &mut tracks {
+        t.offline = true;
+    }
+    tracks
 }
 
 fn load_history(db: Option<&Database>) -> Vec<UiTrack> {

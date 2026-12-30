@@ -842,6 +842,7 @@ mod tests {
     fn onboarding_guest_navigates_to_home() {
         let s = State {
             route: Route::Onboarding,
+            onboarding_step: 2,
             ..State::default()
         };
         let mut rt = make_rt(s);
@@ -1275,16 +1276,22 @@ mod tests {
         let s = State {
             route: Route::Settings,
             auth_modal_open: true,
+            auth_step: 1,
             oauth_input: rune::SecretInput::new("2-999999-".to_owned() + &"a".repeat(140))
                 .single_line(),
             ..State::default()
         };
         let rt = make_rt(s);
         let (btn_x, _) = rt.find("auth-connect-btn").expect("auth-connect-btn");
-        // Modal is 480px centered in 1440px => right edge at 960px.
+        let (paste_x, _) = rt.find("auth-paste-btn").expect("auth-paste-btn");
+        // Modal is 440px centered in 1440px => [500, 940].
         assert!(
-            btn_x < 960.0 && btn_x > 760.0,
+            btn_x > 500.0 && btn_x < 940.0,
             "connect button pushed out of modal: x={btn_x}"
+        );
+        assert!(
+            paste_x > 500.0 && paste_x < 940.0,
+            "paste button pushed out of modal: x={paste_x}"
         );
     }
 
@@ -1410,7 +1417,7 @@ mod tests {
         let mut rt = make_rt(State::default());
         // Let `on_layout` settle exact dock container width before scrubbing across full span.
         rt.frame(1.0 / 60.0);
-        let count = ((rt.state.dock_wave_w + 2.0) / 4.0)
+        let count = ((rt.state.dock_wave_w - 4.0 + 2.0) / 4.0)
             .floor()
             .clamp(16.0, 240.0) as usize;
         assert!(
@@ -1423,7 +1430,7 @@ mod tests {
         let (x_end, y) = rt.find(&last_key).expect("last dock-wave bar");
         let span = x_end - x0;
         assert!(
-            span > rt.state.dock_wave_w - 8.0,
+            span > rt.state.dock_wave_w - 14.0,
             "expected bars to span container width: span={span}, w={}",
             rt.state.dock_wave_w
         );
@@ -1470,7 +1477,7 @@ mod tests {
         assert!(rt.state.tracks.iter().all(|t| t.id != 999_001));
         // With `queue_open` open, `on_layout` narrows `dock_wave_w` and keeps fixed 2px bar / 2px gap.
         rt.frame(1.0 / 60.0);
-        let q_count = ((rt.state.dock_wave_w + 2.0) / 4.0)
+        let q_count = ((rt.state.dock_wave_w - 4.0 + 2.0) / 4.0)
             .floor()
             .clamp(16.0, 240.0) as usize;
         assert!(rt.find(&format!("dock-wave-b-{}", q_count - 1)).is_some());

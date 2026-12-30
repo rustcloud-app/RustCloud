@@ -27,10 +27,11 @@ pub fn icon_btn(spec: IconBtn, on_press: impl Fn(&mut State) + 'static) -> El {
         .label(spec.label)
         .focusable(true)
         .size(spec.box_size, spec.box_size)
+        .min_w(spec.box_size)
+        .min_h(spec.box_size)
         .radius(radius::MD)
         .center()
         .hover(spec.hover_bg)
-        .motion(motion::SNAPPY)
         .on_press(on_press)
         .child(icon(spec.glyph, spec.size).color(spec.fg).a11y_hidden())
 }
@@ -412,11 +413,22 @@ pub fn waveform_scrubber(p: Palette, w: WaveSpec<'_>) -> El {
     } else {
         0.0
     };
+    let head_px = fixed_total_w.map(|fw| {
+        let usable = (fw - 6.0).max(0.0);
+        2.0 + (clamped_prog * usable).clamp(0.0, usable)
+    });
     let cutoff = (clamped_prog * w.bars_count as f32).round() as usize;
     let r = w.bar_w * 0.5;
 
     for (i, amp) in amps.into_iter().enumerate() {
-        let played = i < cutoff;
+        let played = match (head_px, w.fixed_gap) {
+            (Some(px), Some(gap)) => {
+                // Compare bar center straight against the exact playhead pixel so bars turn orange immediately.
+                let bar_center = i as f32 * (w.bar_w + gap) + w.bar_w * 0.5;
+                bar_center <= px + 1.0
+            }
+            _ => i < cutoff,
+        };
         let shaped = match w.style {
             WaveformStyle::Pulse => amp,
             WaveformStyle::Fft => (amp * 1.15 - 0.08).clamp(0.16, 1.0),
@@ -480,10 +492,11 @@ pub fn waveform_scrubber(p: Palette, w: WaveSpec<'_>) -> El {
         }
     }
 
-    // Exact playhead line clamped strictly inside the visible bar area.
+    // Exact playhead line clamped strictly inside `[2, fw - 4]` so neither the playhead nor the
+    // outer bars can bleed past the container edges at 0% or 100%.
     let playhead = if let Some(fw) = fixed_total_w {
-        let max_x = (fw - 2.0).max(0.0);
-        let px = (clamped_prog * fw).clamp(0.0, max_x);
+        let usable = (fw - 6.0).max(0.0);
+        let px = 2.0 + (clamped_prog * usable).clamp(0.0, usable);
         el().key(format!("{}-head", w.key))
             .absolute(px, 0.0)
             .w(2.0)
@@ -497,9 +510,10 @@ pub fn waveform_scrubber(p: Palette, w: WaveSpec<'_>) -> El {
             .absolute(0.0, 0.0)
             .w_full()
             .h(w.height)
+            .px(2.0)
             .center_y()
             .a11y_hidden()
-            .child(el().grow(clamped_prog.max(0.0001)).a11y_hidden())
+            .child(el().grow(clamped_prog.clamp(0.0001, 1.0)).a11y_hidden())
             .child(
                 el().w(2.0)
                     .h(w.height)
@@ -507,37 +521,61 @@ pub fn waveform_scrubber(p: Palette, w: WaveSpec<'_>) -> El {
                     .fill(Color::WHITE.alpha(0.92 * (p.text_1.a as f32 / 255.0)))
                     .a11y_hidden(),
             )
-            .child(el().grow((1.0 - clamped_prog).max(0.0001)).a11y_hidden())
+            .child(
+                el().grow((1.0 - clamped_prog).clamp(0.0001, 1.0))
+                    .a11y_hidden(),
+            )
     };
 
     // Full-area continuous drag/scrub layer (no magnetic snap, 1:1 with the visible bars).
     // Locks `s.scrubbing` throughout the gesture so incoming AudioState ticks never snap the bar back.
     let inner_w_el = match fixed_total_w {
-        Some(fw) => el().w(fw).h(total_h).clip_rounded(0.0),
-        None => el().w_full().h(total_h).clip_rounded(0.0),
+        Some(fw) => el().w(fw).h(total_h).clip_rounded(0.0).clip_y(),
+        None => el().w_full().h(total_h).clip_rounded(0.0).clip_y(),
     };
     let mut inner = inner_w_el.child(track).child(playhead);
     if w.interactive {
+        let is_feed = w.key == "feed-wave";
         let scrub_hit = el()
             .key(format!("{}-scrub", w.key))
             .absolute(0.0, 0.0)
             .w_full()
             .h(w.height)
-            .on_drag(|s: &mut State, d: &mut Drag, _tx: &mut Tx| {
+            .on_drag(move |s: &mut State, d: &mut Drag, _tx: &mut Tx| {
+                let dur = s.feed_preview_dur_sec.max(1.0);
+                let snip_lo = s.feed_preview_start_ratio * dur;
+                let snip_len =
+                    ((s.feed_preview_end_ratio - s.feed_preview_start_ratio) * dur).max(1.0);
                 if d.phase == Phase::Up && d.cancelled() {
-                    s.progress = d.data;
+                    if is_feed {
+                        s.feed_preview_pos_sec = snip_lo + d.data * snip_len;
+                    } else {
+                        s.progress = d.data;
+                    }
                     s.scrubbing = false;
                     return;
                 }
                 if d.phase == Phase::Down {
-                    d.data = s.progress;
+                    d.data = if is_feed {
+                        ((s.feed_preview_pos_sec - snip_lo) / snip_len).clamp(0.0, 1.0)
+                    } else {
+                        s.progress
+                    };
                     s.scrubbing = true;
                 }
                 let ratio = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
-                s.progress = ratio;
+                if is_feed {
+                    s.feed_preview_pos_sec = snip_lo + ratio * snip_len;
+                } else {
+                    s.progress = ratio;
+                }
                 if d.phase == Phase::Up {
                     s.scrubbing = false;
-                    s.seek_to(ratio);
+                    if is_feed {
+                        s.seek_feed_preview(ratio);
+                    } else {
+                        s.seek_to(ratio);
+                    }
                 } else {
                     s.scrubbing = true;
                 }
@@ -551,13 +589,16 @@ pub fn waveform_scrubber(p: Palette, w: WaveSpec<'_>) -> El {
         .w_full()
         .h(total_h)
         .clip_rounded(0.0)
+        .clip_y()
         // Anchor inner wave absolutely so fixed-gap bars never inflate flex row min-width
         // and push right-side dock controls outside the player bar.
         .child(
             el().absolute(0.0, 0.0)
                 .w_full()
                 .h(total_h)
+                .px(2.0)
                 .center()
+                .clip_rounded(0.0)
                 .child(inner),
         )
 }
@@ -771,7 +812,7 @@ pub fn track_row(p: Palette, r: TrackRowSpec<'_>) -> El {
                 fg: rgba(if r.liked { p.accent } else { p.text_3 }),
                 hover_bg: rgba(p.bg_hover),
             },
-            move |s: &mut State| s.toggle_like(idx),
+            move |s: &mut State| s.toggle_like_id(track_id),
         ))
         .child(
             text(if track.snipped {
